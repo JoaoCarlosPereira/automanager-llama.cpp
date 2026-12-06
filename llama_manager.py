@@ -594,6 +594,49 @@ def _inject_ui_base_tag(html: str, port: int, api_key: Optional[str] = None) -> 
         "}"
         "}catch(e){}"
         f"try{{{key_stmt}}}catch(e){{}}"
+        "try{"
+        "var _convertingPdf=false;"
+        "function _isPdf(f){return f&&((f.type||'').toLowerCase()==='application/pdf'||/\\.pdf$/i.test(f.name||''));}"
+        "async function _handleMixedFiles(fileList,dispatch){"
+        "var files=Array.from(fileList||[]),pdfs=files.filter(_isPdf),others=files.filter(function(f){return !_isPdf(f);});"
+        "if(!pdfs.length)return;"
+        "var dt=new DataTransfer();"
+        "others.forEach(function(f){dt.items.add(f);});"
+        "for(var i=0;i<pdfs.length;i++){"
+        "var pf=pdfs[i];"
+        "try{"
+        "var resp=await fetch('/ui/extract-pdf',{method:'POST',headers:{'X-Filename':encodeURIComponent(pf.name||'document.pdf')},body:pf});"
+        "if(!resp.ok)throw new Error('HTTP '+resp.status);"
+        "var data=await resp.json();"
+        "var txtName=(pf.name||'document').replace(/\\.pdf$/i,'')+'.txt';"
+        "dt.items.add(new File([data.text||''],txtName,{type:'text/plain'}));"
+        "}catch(err){console.error('PDF extract failed:',err);}"
+        "}"
+        "if(dt.files.length){_convertingPdf=true;try{dispatch(dt);}finally{_convertingPdf=false;}}"
+        "}"
+        "document.addEventListener('change',function(ev){"
+        "if(_convertingPdf)return;"
+        "var t=ev.target;"
+        "if(!t||t.tagName!=='INPUT'||t.type!=='file'||!t.files||!t.files.length)return;"
+        "var hasPdf=Array.from(t.files).some(_isPdf);"
+        "if(!hasPdf)return;"
+        "ev.stopImmediatePropagation();ev.preventDefault();"
+        "var origFiles=Array.from(t.files);"
+        "t.value='';"
+        "_handleMixedFiles(origFiles,function(dt){"
+        "if(typeof window.addFiles==='function'){window.addFiles(dt.files);}else{t.files=dt.files;t.dispatchEvent(new Event('change',{bubbles:true}));}"
+        "});"
+        "},true);"
+        "document.addEventListener('drop',function(ev){"
+        "if(_convertingPdf)return;"
+        "var fl=ev.dataTransfer&&ev.dataTransfer.files;"
+        "if(!fl||!fl.length||!Array.from(fl).some(_isPdf))return;"
+        "ev.stopImmediatePropagation();ev.preventDefault();"
+        "_handleMixedFiles(fl,function(dt){"
+        "if(typeof window.addFiles==='function'){window.addFiles(dt.files);}"
+        "});"
+        "},true);"
+        "}catch(e){}"
         "})();</script>"
     )
     base_tag += isolation_script
@@ -2803,6 +2846,43 @@ async def stream_logs(request: Request, port: Optional[int] = None):
     if not authenticated:
         raise HTTPException(status_code=401, detail="Nao autenticado")
     return log_manager.stream_logs(stop_event=shutdown_event, request=request, port=port)
+
+
+@app.post("/ui/extract-pdf")
+async def ui_extract_pdf(request: Request):
+    """Extract plain text from an uploaded PDF for the web chat UI."""
+    if not require_auth(request):
+        raise HTTPException(status_code=401)
+    pdf_bytes = await request.body()
+    if not pdf_bytes:
+        raise HTTPException(status_code=400, detail="PDF vazio")
+    if len(pdf_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="PDF excede 25 MB")
+
+    def _run_pdftotext() -> str:
+        proc = subprocess.run(
+            ["pdftotext", "-enc", "UTF-8", "-", "-"],
+            input=pdf_bytes,
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"pdftotext retornou código {proc.returncode}")
+        text = proc.stdout.decode("utf-8", errors="replace").replace("\x00", "")
+        # Strata's web UI caps text attachments at 512 KB
+        if len(text.encode("utf-8")) > 500_000:
+            text = text[:450_000] + "\n\n[... texto truncado em 450k caracteres ...]"
+        return text
+
+    try:
+        extracted = await asyncio.to_thread(_run_pdftotext)
+    except FileNotFoundError:
+        raise HTTPException(status_code=501, detail="pdftotext nao encontrado no sistema")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Falha ao extrair PDF: {exc}")
+
+    return {"text": extracted}
 
 
 @app.api_route("/ui/{port}/{path:path}", methods=["GET", "POST", "OPTIONS"])

@@ -130,6 +130,7 @@ def test_inject_ui_base_tag_sets_strata_api_key():
     assert 'localStorage.setItem("strata.apikey"' in out
     assert '"ui:8086:"' in out
     assert '"ui_8086_"' in out
+    assert "/ui/extract-pdf" in out
     assert "secret-123" in out
 
 
