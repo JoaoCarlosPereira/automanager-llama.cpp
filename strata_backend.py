@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import threading
+import time
+import urllib.request
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from paths import INSTALL_ROOT
@@ -27,18 +29,88 @@ def _warm_files_async(paths: List[str]) -> None:
         return
 
     def _worker() -> None:
+        buf_size = 16 * 1024 * 1024
         for path in to_warm:
             try:
                 fd = os.open(path, os.O_RDONLY)
                 try:
                     if hasattr(os, "posix_fadvise"):
                         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                    while os.read(fd, buf_size):
+                        pass
                 finally:
                     os.close(fd)
             except OSError:
                 pass
 
     threading.Thread(target=_worker, name="strata-page-warmer", daemon=True).start()
+
+
+def warm_strata_instance_async(
+    port: int, api_token: str, proc: Any, logger: Any = None
+) -> None:
+    """Wait for a Strata instance to become ready and run 2 short warmup prompts.
+
+    Populates VRAM expert cache, CUDA graphs, and DFlash2 state so the first
+    real user request runs at full speed instead of hitting cold-start stalls.
+    """
+    def _worker() -> None:
+        health_url = f"http://127.0.0.1:{port}/health"
+        deadline = time.time() + 360.0
+        ready = False
+        while time.time() < deadline:
+            if proc is not None and proc.poll() is not None:
+                return
+            try:
+                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                pass
+            time.sleep(2.0)
+
+        if not ready:
+            return
+
+        chat_url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        prompts = (
+            "List numbers 1 to 15.",
+            "Briefly explain how a GPU works.",
+        )
+        for idx, text in enumerate(prompts, start=1):
+            if proc is not None and proc.poll() is not None:
+                return
+            payload = json.dumps(
+                {
+                    "model": "qwen4",
+                    "messages": [{"role": "user", "content": text}],
+                    "max_tokens": 150,
+                    "temperature": 0.2,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                chat_url,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {api_token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60.0) as resp:
+                    resp.read()
+                if logger is not None:
+                    logger.info("Strata warmup %d/%d completed on port %s", idx, len(prompts), port)
+            except Exception as exc:
+                if logger is not None:
+                    logger.warning("Strata warmup %d/%d failed on port %s: %s", idx, len(prompts), port, exc)
+                break
+
+    threading.Thread(
+        target=_worker, name=f"strata-warmup-{port}", daemon=True
+    ).start()
 
 _DEFAULT_STRATA_ROOTS = (
     os.environ.get("STRATA_ROOT", "").strip(),

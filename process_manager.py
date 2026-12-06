@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import signal
@@ -20,7 +21,7 @@ from llama_server_bin import (
 )
 from gpu_manager import reasoning_cli_args, mtp_cli_args
 from schemas import StartRequest, GPUWeight, DEFAULT_PARALLEL_SLOTS, DEFAULT_BATCH_SIZE, DEFAULT_MTP_DRAFT_TOKENS, DEFAULT_CACHE_TYPE, TURBOQUANT_DEFAULT_CACHE_K, TURBOQUANT_DEFAULT_CACHE_V
-from strata_backend import build_strata_launch, is_strata_model
+from strata_backend import build_strata_launch, is_strata_model, warm_strata_instance_async
 from paths import INSTALL_ROOT
 
 # Lazy import to avoid circular dependency with auto_balance
@@ -770,11 +771,7 @@ class ProcessManager:
             proc._start_time = time.time()
             with self._lock:
                 self.processes[port] = proc
-                try:
-                    with open(run_cfg_path, "r", encoding="utf-8") as fh:
-                        self._strata_names[port] = json.load(fh).get("model_name") or ""
-                except Exception:
-                    self._strata_names.pop(port, None)
+                self._strata_names.pop(port, None)
                 self._requests[port] = StartRequest(
                     path=model_path,
                     card_id=card_id,
@@ -882,8 +879,9 @@ class ProcessManager:
                 try:
                     with open(run_cfg_path, "r", encoding="utf-8") as fh:
                         self._strata_names[port] = json.load(fh).get("model_name") or ""
-                except Exception:
+                except (OSError, ValueError) as exc:
                     self._strata_names.pop(port, None)
+                    logger.warning("Could not read Strata model name from %s: %s", run_cfg_path, exc)
                 self._requests[port] = StartRequest(
                     path=model_path,
                     card_id=card_id,
@@ -896,6 +894,7 @@ class ProcessManager:
                     port=port,
                 )
             self.log_manager.start_streaming(port, proc, cmd=cmd)
+            warm_strata_instance_async(port, api_token, proc, logger=logger)
             return {
                 "message": "Servidor Strata iniciado",
                 "port": port,
