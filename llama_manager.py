@@ -1305,15 +1305,20 @@ async def _generic_openai_models_for_listing(instances: List[Dict[str, Any]]) ->
         if listing_id in local_ids:
             continue
 
+        ctx_len = int(model.context_length or 0)
         entry = {
             "id": listing_id,
             "object": "model",
             "owned_by": "generic-openai",
             "created": int(time.time()),
+            **({"context_length": ctx_len} if ctx_len > 0 else {}),
+            **({"max_completion_tokens": int(model.output_token_limit)} if model.output_token_limit else {}),
             "meta": {
                 "backend_id": model.backend_id,
                 "account_id": model.account_id,
                 "account_ids": generic_openai_catalog.get_model_accounts(model.id),
+                "n_ctx": ctx_len,
+                "n_ctx_train": ctx_len,
                 "context_length": model.context_length,
                 "max_completion_tokens": model.output_token_limit,
                 "api_type": getattr(model, "api_type", "openai"),
