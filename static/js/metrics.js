@@ -65,11 +65,14 @@ export async function updateStatus() {
             const dot = tabBtn?.querySelector('.tab-status-dot');
 
             const isRunning = inst && inst.status === 'running';
+            const isStarting = inst && inst.status === 'starting';
             // Só reescreve badge/ações quando o estado realmente muda: recriar os
             // botões a cada poll (1s) matava hover/transições e engolia cliques.
             const renderKey = isRunning
                 ? `running:${inst.port}`
-                : (inst && inst.status === 'stopped') ? 'stopped' : 'offline';
+                : isStarting
+                    ? `starting:${inst.port}`
+                    : (inst && inst.status === 'stopped') ? 'stopped' : 'offline';
             const stateChanged = tabEl.dataset.lastRenderKey !== renderKey;
 
             if (isRunning) {
@@ -88,6 +91,13 @@ export async function updateStatus() {
                         window.modelConfigs[path] = { ...inst.config, ...(window.modelConfigs[path] || {}) };
                     }
                 }
+            } else if (isStarting) {
+                if (stateChanged) {
+                    statusBadge.innerHTML = '<i class="fas fa-circle-notch animate-spin mr-2"></i> SUBINDO...';
+                    statusBadge.className = 'tab-status-badge px-5 py-2.5 rounded-xl text-ui-body-sm font-black tracking-[0.2em] uppercase glass border-amber-500/40 text-amber-400 bg-amber-500/5';
+                    actions.innerHTML = getTabActionsHtml(path, tab.id, true, inst.port);
+                    if (dot) dot.className = 'tab-status-dot w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0 transition-all duration-500';
+                }
             } else if (stateChanged && inst && inst.status === 'stopped') {
                 statusBadge.innerText = 'ERRO';
                 statusBadge.className = 'tab-status-badge px-5 py-2.5 rounded-xl text-ui-body-sm font-black tracking-[0.2em] uppercase glass border-rose-500/40 text-rose-400 bg-rose-500/5';
@@ -101,7 +111,7 @@ export async function updateStatus() {
             }
             tabEl.dataset.lastRenderKey = renderKey;
 
-            if (inst && (inst.status === 'running' || inst.status === 'stopped')) {
+            if (inst && (inst.status === 'running' || inst.status === 'starting' || inst.status === 'stopped')) {
                 if (state.currentTabId === tab.id) {
                     attachTabLogs(tab.id, inst.port);
                 }

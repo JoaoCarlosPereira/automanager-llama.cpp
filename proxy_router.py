@@ -48,6 +48,7 @@ logger = logging.getLogger("automanager")
 AGENT_TAG_RE = re.compile(r"\[AGENT:([A-Za-z0-9_-]+)\]")
 CURSOR_SUBAGENT_MARKER = "you are running as a subagent under a parent agent"
 CURSOR_SUBAGENT_TAG = "cursor-subagent"
+OPENCLAUDE_SUBAGENT_TAG = "openclaude-subagent"
 
 # Margem de segurança sobre a estimativa de tokens (chars//4) — TechSpec.
 TOKEN_ESTIMATE_MARGIN = 1.1
@@ -199,6 +200,22 @@ def gpu_label(instance: Dict[str, Any]) -> str:
     name = chosen.get("name") or "GPU"
     index = chosen.get("index")
     return f"{name} #{index}" if index is not None else name
+
+
+def gpu_primary_index(instance: Dict[str, Any]) -> Optional[int]:
+    """Índice da GPU ativa principal (ou None se CPU)."""
+    config = instance.get("config") or {}
+    weights = config.get("gpu_weights") or []
+    gpus = [
+        w for w in weights
+        if isinstance(w, dict) and w.get("device", "gpu") == "gpu" and w.get("active", True)
+    ]
+    if not gpus:
+        return None
+    main = next((w for w in gpus if w.get("is_main")), None)
+    chosen = main or max(gpus, key=lambda w: w.get("weight", 0))
+    idx = chosen.get("index")
+    return int(idx) if idx is not None and idx >= 0 else None
 
 
 def usage_for_accounting(usage: Any) -> Optional[dict]:
@@ -631,6 +648,8 @@ class ProxyRouter:
         subagent_seed = self._cursor_subagent_seed(body)
         if tag is None and subagent_seed:
             tag = CURSOR_SUBAGENT_TAG
+        if tag is None and self._is_openclaude_subagent(body):
+            tag = OPENCLAUDE_SUBAGENT_TAG
 
         session_id = lower_headers.get("x-automanager-session-id")
         if session_id:
@@ -671,6 +690,28 @@ class ProxyRouter:
             if CURSOR_SUBAGENT_MARKER in text.lower():
                 return text
         return ""
+
+    @staticmethod
+    def _is_openclaude_subagent(body: dict) -> bool:
+        """OpenClaude children inherit the parent system prompt but lack Agent."""
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return False
+        system = next(
+            (_content_text(m.get("content")) for m in messages
+             if isinstance(m, dict) and m.get("role") == "system"),
+            "",
+        )
+        if not system.startswith("You are OpenClaude, built on the Claude Agent SDK."):
+            return False
+        tools = body.get("tools")
+        if not isinstance(tools, list) or not tools:
+            return False
+        names = {
+            str((tool.get("function") or {}).get("name") or tool.get("name") or "")
+            for tool in tools if isinstance(tool, dict)
+        }
+        return "Agent" not in names and {"Bash", "Read", "Write"}.issubset(names)
 
     @staticmethod
     def detect_tag(body: dict) -> Optional[str]:
@@ -1201,13 +1242,17 @@ class ProxyRouter:
         ]
 
     def _routing_instances(
-        self, *, include_unavailable_ollama: bool = False
+        self,
+        *,
+        include_unavailable_ollama: bool = False,
+        include_starting: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return local/sidecar instances plus direct Ollama Cloud accounts."""
         status = self._get_status() or {}
+        allowed_statuses = ("running", "starting") if include_starting else ("running",)
         instances = [
             inst for inst in status.get("instances", [])
-            if inst.get("status") == "running" and inst.get("port") is not None
+            if inst.get("status") in allowed_statuses and inst.get("port") is not None
         ]
         known_ids = {self._backend_id(inst) for inst in instances}
         instances.extend(
@@ -1512,7 +1557,9 @@ class ProxyRouter:
         )
         config = self._config.get_config()
         snapshot = []
-        for inst in self._routing_instances(include_unavailable_ollama=True):
+        for inst in self._routing_instances(
+            include_unavailable_ollama=True, include_starting=True
+        ):
             port = inst["port"]
             model_path = inst.get("model_path")
             backend_id = self._backend_id(inst)
@@ -1547,6 +1594,8 @@ class ProxyRouter:
                             rate_limited_until = account_until
             if port in self._disabled_ports:
                 state = "disabled"
+            elif inst.get("status") == "starting":
+                state = "starting"
             elif is_rate_limited:
                 state = "rate_limited"
             elif cooldown_until is not None:
@@ -1560,6 +1609,10 @@ class ProxyRouter:
             else:
                 state = "online"
             latency_ms = self._benchmark_latency(inst)
+            gpu_name = gpu_label(inst)
+            gpu_idx = inst.get("gpu_index")
+            if gpu_idx is None:
+                gpu_idx = gpu_primary_index(inst)
             snapshot.append({
                 "port": port,
                 "model": inst.get("model"),
@@ -1569,7 +1622,10 @@ class ProxyRouter:
                 "backend_type": backend_type,
                 "config_backend_id": self._config_backend_id(inst),
                 "provider": inst.get("provider"),
-                "gpu": gpu_label(inst),
+                "gpu": gpu_name,
+                "gpu_index": gpu_idx,
+                "gpu_util": inst.get("gpu_util"),
+                "gpu_temp": inst.get("gpu_temp"),
                 "role": "primary" if is_primary else "secondary",
                 "state": state,
                 "in_flight": in_flight,

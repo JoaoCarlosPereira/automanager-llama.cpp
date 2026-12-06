@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from urllib.parse import unquote
 import uvicorn
 import httpx
-from typing import List, Optional, Tuple, Dict, Any, Literal
+from typing import List, Optional, Tuple, Dict, Any, Literal, Iterable
 from fastapi import FastAPI, HTTPException, Request, Depends, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -403,11 +403,16 @@ async def _proxy_open_stream_with_retry(
     headers: Dict[str, str],
     backend_label: str = "",
     retry_rate_limits: bool = True,
+    emit_prefill_keepalive: bool = False,
+    keepalive_interval: float = 10.0,
 ) -> Tuple[httpx.Response, Optional[Any]]:
     """Abre SSE e confirma o primeiro byte antes de entregar 200 ao cliente.
 
     Uma resposta HTTP 200 com corpo vazio ainda e falha. Enquanto nenhum byte
     foi exposto ao Cursor, podemos repetir/fazer failover sem duplicar saida.
+    Para backends locais com prefill longo, emit_prefill_keepalive envia
+    comentarios SSE ': keepalive' a cada keepalive_interval segundos enquanto
+    aguarda o primeiro token sem cancelar a leitura do upstream.
     """
     last_exc: Optional[Exception] = None
     for attempt in range(_PROXY_MAX_ATTEMPTS):
@@ -439,6 +444,33 @@ async def _proxy_open_stream_with_retry(
                 return upstream, None
 
             iterator = upstream.aiter_bytes().__aiter__()
+            if emit_prefill_keepalive and upstream.status_code == 200:
+                async def stream_with_prefill_keepalive(it=iterator):
+                    next_task = asyncio.create_task(it.__anext__())
+                    try:
+                        while True:
+                            done, _ = await asyncio.wait(
+                                {next_task}, timeout=keepalive_interval
+                            )
+                            if next_task in done:
+                                try:
+                                    first = next_task.result()
+                                except StopAsyncIteration:
+                                    return
+                                if first:
+                                    yield first
+                                    break
+                                next_task = asyncio.create_task(it.__anext__())
+                            else:
+                                yield b": keepalive\n\n"
+                        async for item in it:
+                            yield item
+                    finally:
+                        if not next_task.done():
+                            next_task.cancel()
+
+                return upstream, stream_with_prefill_keepalive()
+
             try:
                 while True:
                     first_chunk = await asyncio.wait_for(
@@ -486,9 +518,39 @@ async def _proxy_open_stream_with_retry(
     raise RuntimeError("proxy stream retry exhausted")
 
 
-def _inject_ui_base_tag(html: str, port: int) -> str:
-    """Rewrite llama-server index HTML for reverse-proxy under /ui/{port}/."""
+def _inject_ui_base_tag(html: str, port: int, api_key: Optional[str] = None) -> str:
+    """Rewrite backend index HTML for reverse-proxy under /ui/{port}/."""
     base_tag = f'<base href="/ui/{port}/">'
+    prefix = f"ui:{port}:"
+    idb_prefix = f"ui_{port}_"
+    key_stmt = (
+        f'localStorage.setItem("strata.apikey",JSON.stringify({json.dumps(api_key)}));'
+        if api_key
+        else ""
+    )
+    isolation_script = (
+        "<script>(function(){"
+        f"var p={json.dumps(prefix)},ip={json.dumps(idb_prefix)};"
+        "try{"
+        "var ls=window.localStorage,sp=Storage.prototype;"
+        "var g=sp.getItem,s=sp.setItem,r=sp.removeItem,c=sp.clear;"
+        "sp.getItem=function(k){return g.call(this,this===ls?p+k:k);};"
+        "sp.setItem=function(k,v){return s.call(this,this===ls?p+k:k,v);};"
+        "sp.removeItem=function(k){return r.call(this,this===ls?p+k:k);};"
+        "sp.clear=function(){if(this!==ls)return c.call(this);"
+        "for(var i=ls.length-1;i>=0;i--){var k=ls.key(i);if(k&&k.indexOf(p)===0)r.call(ls,k);}};"
+        "}catch(e){}"
+        "try{"
+        "if(window.IDBFactory&&IDBFactory.prototype){"
+        "var idb=IDBFactory.prototype,op=idb.open,dl=idb.deleteDatabase;"
+        "idb.open=function(n,v){var nn=ip+n;return arguments.length>1?op.call(this,nn,v):op.call(this,nn);};"
+        "if(dl)idb.deleteDatabase=function(n){return dl.call(this,ip+n);};"
+        "}"
+        "}catch(e){}"
+        f"try{{{key_stmt}}}catch(e){{}}"
+        "})();</script>"
+    )
+    base_tag += isolation_script
     html, count = re.subn(
         r"(<head[^>]*>)",
         rf"\1{base_tag}",
@@ -931,6 +993,64 @@ def _local_instance_view(instance: Dict[str, Any]) -> Dict[str, Any]:
     return view
 
 
+def _enrich_backends_gpu_metrics(
+    backends: Iterable[Dict[str, Any]], metrics: Optional[Dict[str, Any]] = None
+) -> None:
+    if not metrics or not isinstance(metrics, dict):
+        return
+    gpu_list = metrics.get("gpus", [])
+    gpu_map = {
+        g.get("index"): g
+        for g in gpu_list
+        if isinstance(g, dict) and g.get("index") is not None
+    }
+    cpu_util = metrics.get("cpu")
+    cpu_temp = metrics.get("cpu_temp")
+    for b in backends:
+        if b.get("backend_type") == "platform":
+            continue
+        idx = b.get("gpu_index")
+        if idx is None:
+            config = b.get("config") or {}
+            weights = config.get("gpu_weights") or []
+            active = [
+                w for w in weights
+                if isinstance(w, dict) and w.get("device", "gpu") == "gpu" and w.get("active", True)
+            ]
+            if active:
+                main = next((w for w in active if w.get("is_main")), None) or active[0]
+                idx = main.get("index")
+            if idx is None:
+                gpu_str = str(b.get("gpu") or "")
+                m = re.search(r"#(\d+)", gpu_str)
+                if m:
+                    idx = int(m.group(1))
+        if idx is not None and idx in gpu_map:
+            b["gpu_index"] = idx
+            g = gpu_map[idx]
+            try:
+                b["gpu_util"] = int(round(float(g.get("util", 0))))
+            except (ValueError, TypeError):
+                b["gpu_util"] = None
+            try:
+                b["gpu_temp"] = int(round(float(g.get("temp", 0))))
+            except (ValueError, TypeError):
+                b["gpu_temp"] = None
+        elif str(b.get("gpu") or "").strip().upper() == "CPU":
+            b["gpu_index"] = None
+            try:
+                b["gpu_util"] = int(round(float(cpu_util))) if cpu_util is not None else None
+            except (ValueError, TypeError):
+                b["gpu_util"] = None
+            try:
+                b["gpu_temp"] = int(round(float(cpu_temp))) if cpu_temp is not None else None
+            except (ValueError, TypeError):
+                b["gpu_temp"] = None
+        else:
+            b.setdefault("gpu_util", None)
+            b.setdefault("gpu_temp", None)
+
+
 def _hybrid_status() -> Dict[str, Any]:
     status = dict(process_manager.get_status() or {})
     local_instances = [
@@ -959,6 +1079,7 @@ def _hybrid_status() -> Dict[str, Any]:
 
     # Aggregated metrics
     metrics = gpu_manager.get_metrics()
+    _enrich_backends_gpu_metrics(local_instances, metrics)
     audit_total = 0
     try:
         audit_total = context_optimizer.query_audit_logs().get("total", 0)
@@ -1429,7 +1550,7 @@ async def start_model(req: StartRequest, authenticated: bool = Depends(require_a
         )
         dflash_candidates = [
             path for path in (model_entry or {}).get("mtp_candidates", [])
-            if os.path.basename(path).lower().startswith(("dflash-", "dflash_"))
+            if os.path.basename(path).lower().startswith(("dflash-", "dflash_", "dspark-", "dspark_"))
         ]
         if len(dflash_candidates) == 1 and not gpu_manager.detect_model_mtp(req.path):
             req.mtp_model_path = dflash_candidates[0]
@@ -1471,6 +1592,8 @@ async def start_model(req: StartRequest, authenticated: bool = Depends(require_a
         base_settings["llama_server_bin"] = req.llama_server_bin
     if req.turboquant_preset:
         base_settings["turboquant_preset"] = req.turboquant_preset
+    if req.backend:
+        base_settings["backend"] = req.backend
 
     if req.auto_balance:
         # Smart calibration respeita pins do usuário (GPU e campos); auto-balance clássico não.
@@ -1519,6 +1642,7 @@ async def start_model(req: StartRequest, authenticated: bool = Depends(require_a
         port=req.port,
         llama_server_bin=req.llama_server_bin,
         manual_gpu_override=req.manual_gpu_override,
+        backend=req.backend,
     )
     _invalidate_models_cache()
     return result
@@ -2272,12 +2396,15 @@ async def ui_proxy(request: Request, port: int, path: str = ""):
 
     headers = dict(request.headers)
     headers.pop("host", None)
+    api_token = token_manager.get_or_create()
+    if api_token and "authorization" not in {k.lower() for k in headers}:
+        headers["authorization"] = f"Bearer {api_token}"
 
     try:
         if is_index:
             resp = await client.get(target_url, headers=headers, timeout=10.0)
             if resp.status_code == 200:
-                html = _inject_ui_base_tag(resp.text, port)
+                html = _inject_ui_base_tag(resp.text, port, api_key=api_token)
                 return HTMLResponse(content=html, status_code=200)
 
         resp = await client.send(
@@ -2400,8 +2527,8 @@ async def set_mtp_model(req: SetMtpModelRequest, authenticated: bool = Depends(r
             raise HTTPException(status_code=403, detail="Draft fora do diretório de modelos")
         if not os.path.isfile(draft_path):
             raise HTTPException(status_code=404, detail="Arquivo draft não encontrado")
-        if not os.path.basename(draft_path).lower().startswith(("mtp-", "mtp_", "dflash-", "dflash_")):
-            raise HTTPException(status_code=400, detail="O arquivo selecionado não parece ser um draft MTP ou DFlash")
+        if not os.path.basename(draft_path).lower().startswith(("mtp-", "mtp_", "dflash-", "dflash_", "dspark-", "dspark_")):
+            raise HTTPException(status_code=400, detail="O arquivo selecionado não parece ser um draft MTP, DFlash ou DSpark")
         mtp_path = draft_path.replace("\\", "/")
     else:
         mtp_path = None
@@ -3054,14 +3181,12 @@ async def _count_request_tokens(
         if (limit := _local_context_limit(instance)) is not None
     ]
     conservative_required = token_counter.conservative_required_context(data)
-    # conservative_required is based on raw serialized JSON bytes (1 byte ~ 1 unit).
-    # Since BPE tokenizers produce at least 2 to 4 bytes per token on code/text,
-    # raw bytes // 2 is a guaranteed safe upper bound for actual token count.
-    # Comparing raw bytes directly to context token limits falsely triggered slow exact
-    # /tokenize HTTP calls on prompts that used only ~25-30% of the context window.
-    safe_token_estimate = conservative_required // 2
-    exact_required = bool(
-        local_limits and safe_token_estimate > min(local_limits)
+    # The conservative counter is a byte-based upper bound.  Whenever that
+    # upper bound crosses a local context limit, resolve the ambiguity with the
+    # model tokenizer before routing; otherwise the byte count can be mistaken
+    # for a token count and valid prompts are rejected with a false 413.
+    exact_required = _requires_exact_token_count(
+        conservative_required, local_limits
     )
     budget = await token_counter.count(
         data,
@@ -3081,6 +3206,14 @@ async def _count_request_tokens(
         budget.duration_ms,
     )
     return budget
+
+
+def _requires_exact_token_count(
+    conservative_required: int, local_limits: Iterable[int]
+) -> bool:
+    """Resolve a byte upper bound with the tokenizer before it can cause 413."""
+    limits = list(local_limits)
+    return bool(limits and conservative_required > min(limits))
 
 
 async def _smart_proxy_forward(
@@ -3130,7 +3263,12 @@ async def _smart_proxy_forward(
     # sao apenas informativos; o provedor decide o contexto efetivo.
     await _fetch_platform_model_catalog()
 
-    token_budget = await _count_request_tokens(data, instances, route_headers)
+    # Deixe o backend decidir se o prompt cabe no contexto. Estimativas locais
+    # nao devem bloquear nem redirecionar requisicoes antes do envio.
+    token_budget = RequestTokenBudget(
+        prompt_tokens=0, output_tokens=0, overhead_tokens=0, media_tokens=0,
+        required_context=0, source="backend_validation", duration_ms=0.0,
+    )
 
     proxy_settings = config_manager.get_smart_proxy_settings()
     co_enabled = bool(
@@ -3161,6 +3299,10 @@ async def _smart_proxy_forward(
             return JSONResponse(exc.payload(), status_code=exc.status_code)
 
         planned_decision = plan.decision
+        # O otimizador pode rejeitar ou reescrever o prompt por estimativa.
+        # Modelos locais recebem o payload original e decidem no backend.
+        if planned_decision.backend_type == "local":
+            co_enabled = False
         instances = _hybrid_status().get("instances", [])
         decision_instance = next(
             (
@@ -3708,6 +3850,7 @@ async def _smart_proxy_forward(
                     headers=headers,
                     backend_label=backend_label,
                     retry_rate_limits=decision.backend_type != "platform",
+                    emit_prefill_keepalive=(decision.backend_type == "local"),
                 )
                 log_manager.record_proxy_request(
                     path=f"/v1/{path}",
@@ -4170,27 +4313,6 @@ async def openai_proxy(
         client_requested_model, target_instance, instances
     )
 
-    if request.method == "POST" and path_norm in {"chat/completions", "messages"}:
-        context_limit = _local_context_limit(target_instance)
-        if context_limit is not None:
-            token_budget = await _count_request_tokens(
-                data, [target_instance], route_headers
-            )
-            if token_budget.required_context > context_limit:
-                logger.warning(
-                    "[proxy] direct request rejected: context_too_large "
-                    "backend=%s prompt_tokens=%s required_context=%s "
-                    "max_context=%s source=%s",
-                    target_instance.get("port"), token_budget.prompt_tokens,
-                    token_budget.required_context, context_limit,
-                    token_budget.source,
-                )
-                return _context_too_large_response(
-                    token_budget.prompt_tokens,
-                    context_limit,
-                    token_budget.required_context,
-                )
-
     headers = dict(request.headers)
     headers.pop("host", None)
     # O corpo pode ter sido re-serializado (alias/forward_model); o
@@ -4251,6 +4373,9 @@ async def openai_proxy(
                     content=body,
                     headers=headers,
                     backend_label=backend_label,
+                    emit_prefill_keepalive=(
+                        target_instance.get("backend_type", "local") == "local"
+                    ),
                 )
                 log_manager.record_proxy_request(
                     path=f"/v1/{path}",
@@ -4486,7 +4611,11 @@ async def proxy_status(authenticated: bool = Depends(require_auth)):
         raise HTTPException(status_code=401)
     settings = config_manager.get_smart_proxy_settings()
     backends = proxy_router.backends_snapshot()
+    metrics = gpu_manager.get_metrics()
+    _enrich_backends_gpu_metrics(backends, metrics)
     primary = next((b for b in backends if b["role"] == "primary"), None)
+    if primary:
+        _enrich_backends_gpu_metrics([primary], metrics)
     sessions = await proxy_router.sessions()
     # Snapshot em memoria (headers de rate-limit + ultimo /oauth/usage).
     # O painel aplica a cada poll (~3s) sem bater de novo na Anthropic.
@@ -4512,7 +4641,10 @@ async def proxy_status(authenticated: bool = Depends(require_auth)):
 async def proxy_backends(authenticated: bool = Depends(require_auth)):
     if not authenticated:
         raise HTTPException(status_code=401)
-    return proxy_router.backends_snapshot()
+    backends = proxy_router.backends_snapshot()
+    metrics = gpu_manager.get_metrics()
+    _enrich_backends_gpu_metrics(backends, metrics)
+    return backends
 
 
 @app.post("/proxy/backends/{port}/enable")
@@ -6688,6 +6820,7 @@ def _auto_start_default_model() -> None:
                 port=port,
                 manual_gpu_override=manual_gpu_override,
                 llama_server_bin=saved_cfg.get("llama_server_bin"),
+                backend=saved_cfg.get("backend"),
             )
             logger.info(f"Auto-start: {model_path} started on port {port} (result: {start_result})")
             # Small delay between starts to avoid resource contention peaks

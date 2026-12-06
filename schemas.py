@@ -90,6 +90,7 @@ class StartRequest(BaseModel):
     turboquant_preset: Optional[str] = None  # Preset TurboQuant+ (UI / persistência por modelo)
     mmproj_disabled: bool = False  # True = usuário escolheu explicitamente "Sem visão"
     vision_enabled: Optional[bool] = None  # Preferência local de Vision; None = legado
+    backend: Optional[Literal["llama_cpp", "strata"]] = None  # Engine backend ("llama_cpp" | "strata")
 
 
 class DeleteRequest(BaseModel):

@@ -449,6 +449,7 @@ class ConfigManager:
             "pinned_fields": merged.get("pinned_fields") or {},
             "llama_server_bin": llama_server_bin,
             "turboquant_preset": turboquant_preset,
+            "backend": merged.get("backend") or prev.get("backend"),
             "proxy_eligible": merged.get("proxy_eligible", DEFAULT_PROXY_ELIGIBLE),
             "max_parallel_requests": merged.get(
                 "max_parallel_requests", DEFAULT_MAX_PARALLEL_REQUESTS

@@ -180,6 +180,7 @@ export async function setProxyMaxParallel(input, path, backendId = null, cardId 
 
 const STATE_STYLES = {
     online: 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10',
+    starting: 'text-amber-400 border-amber-500/40 bg-amber-500/10',
     busy: 'text-amber-400 border-amber-500/40 bg-amber-500/10',
     cooldown: 'text-orange-400 border-orange-500/40 bg-orange-500/10',
     disabled: 'text-rose-400 border-rose-500/40 bg-rose-500/10',
@@ -191,6 +192,7 @@ const STATE_STYLES = {
 // Rótulos exibidos em PT-BR; os valores da API permanecem em inglês (contrato)
 const STATE_LABELS = {
     online: 'ONLINE',
+    starting: 'SUBINDO...',
     busy: 'OCUPADO',
     cooldown: 'EM RECUPERAÇÃO',
     disabled: 'DESATIVADO',
@@ -255,6 +257,20 @@ function localMetricColor(kind, pct) {
     return '#2dd4bf';
 }
 
+function localGpuUtilColor(pct) {
+    if (pct == null) return '#475569';
+    if (pct < 70) return '#34d399';
+    if (pct < 90) return '#f59e0b';
+    return '#ef4444';
+}
+
+function localGpuTempColor(tempC) {
+    if (tempC == null) return '#475569';
+    if (tempC < 60) return '#2dd4bf';
+    if (tempC < 75) return '#f59e0b';
+    return '#f43f5e';
+}
+
 function shortGpuLabel(gpu) {
     const text = String(gpu || 'CPU').trim();
     if (!text) return 'CPU';
@@ -277,41 +293,46 @@ function shortModelLabel(model) {
     return text.replace(/\.gguf$/i, '');
 }
 
-/** Capacidade livre e prontidão de startup — substitutos locais de Semanal/Sessão. */
+/** Uso da GPU e Temperatura da GPU — substitutos de Capacidade e Prontidão para modelos locais. */
 function localGaugesHtml(backend) {
-    const maxParallel = Math.max(0, Number(backend.max_parallel) || 0);
-    const inFlight = Math.max(0, Number(backend.in_flight) || 0);
-    const free = Math.max(0, maxParallel - inFlight);
-    const capacityPct = maxParallel > 0
-        ? Math.max(0, Math.min(100, Math.round((free / maxParallel) * 100)))
-        : null;
-    const capacityColor = capacityPct == null ? '#475569' : localMetricColor('capacity', capacityPct);
-    const capacityCenter = capacityPct == null ? '—' : `${capacityPct}%`;
-    const capacityHint = maxParallel > 0
-        ? `${free}/${maxParallel} livres`
-        : 'sem slots';
+    const isCpu = !backend.gpu || String(backend.gpu).trim().toUpperCase() === 'CPU';
 
-    const latency = Number(backend.startup_latency_ms);
-    const measured = Number.isFinite(latency) && latency > 0;
-    let startupPct = null;
-    if (measured) {
-        // Mais rápido → anel mais cheio (escala ~1.5s).
-        startupPct = Math.max(5, Math.min(100, Math.round(100 * Math.exp(-latency / 1500))));
-    } else if (backend.state === 'offline' || backend.state === 'disabled') {
-        startupPct = 0;
+    // 1. Uso da GPU (ou CPU)
+    const utilVal = backend.gpu_util != null ? Number(backend.gpu_util) : null;
+    const hasUtil = utilVal != null && Number.isFinite(utilVal);
+    const utilPct = hasUtil ? Math.max(0, Math.min(100, Math.round(utilVal))) : null;
+    const utilColor = utilPct == null ? '#475569' : localGpuUtilColor(utilPct);
+    const utilCenter = utilPct == null ? '—' : `${utilPct}%`;
+    const utilSub = isCpu ? 'cpu' : 'gpu';
+    let utilHint = 'aguardando';
+    if (backend.state === 'offline' || backend.state === 'disabled') {
+        utilHint = 'indisponível';
+    } else if (hasUtil) {
+        if (utilPct === 0) utilHint = 'ociosa';
+        else if (utilPct < 70) utilHint = `${utilPct}% em uso`;
+        else if (utilPct < 90) utilHint = 'carga alta';
+        else utilHint = 'carga máxima';
     }
-    const startupColor = startupPct == null ? '#475569' : localMetricColor('startup', startupPct);
-    const startupCenter = measured ? formatLatencyShort(latency) : '…';
-    let startupHint = 'aguardando medição';
-    if (measured) {
-        const rank = backend.speed_rank;
-        if (rank === 0) startupHint = 'principal';
-        else if (Number.isFinite(Number(rank)) && Number(rank) > 0) startupHint = `${rank}º em velocidade`;
-        else startupHint = 'startup medido';
-    } else if (backend.state === 'offline' || backend.state === 'disabled') {
-        startupHint = 'indisponível';
+
+    // 2. Temperatura da GPU (ou CPU)
+    const tempVal = backend.gpu_temp != null ? Number(backend.gpu_temp) : null;
+    const hasTemp = tempVal != null && Number.isFinite(tempVal);
+    const tempColor = !hasTemp ? '#475569' : localGpuTempColor(tempVal);
+    const tempCenter = hasTemp ? `${Math.round(tempVal)}°C` : '—';
+    const tempPct = hasTemp ? Math.max(0, Math.min(100, Math.round(tempVal))) : 0;
+    let tempHint = 'aguardando';
+    if (backend.state === 'offline' || backend.state === 'disabled') {
+        tempHint = 'indisponível';
+    } else if (hasTemp) {
+        if (tempVal < 55) tempHint = 'fria · estável';
+        else if (tempVal < 70) tempHint = 'normal';
+        else if (tempVal < 82) tempHint = 'aquecida';
+        else tempHint = 'alta';
     }
+
     const gpuShort = shortGpuLabel(backend.gpu);
+    const utilName = isCpu ? 'Uso da CPU' : 'Uso da GPU';
+    const tempName = isCpu ? 'Temp. CPU' : 'Temperatura da GPU';
 
     return `
         <div class="quota-accounts-host local-meta-host">
@@ -320,26 +341,26 @@ function localGaugesHtml(backend) {
             </div>
         </div>
         <div class="quota-gauges-host">
-            <div class="quota-gauges" aria-label="Capacidade e startup local">
-                <div class="quota-gauge" data-kind="capacity" title="Slots livres: ${esc(capacityHint)}">
-                    <div class="quota-gauge-ring" style="--quota-pct:${capacityPct ?? 0};--quota-color:${capacityColor}">
+            <div class="quota-gauges" aria-label="Uso da GPU e Temperatura local">
+                <div class="quota-gauge" data-kind="gpu-util" title="${esc(utilName)}: ${esc(utilCenter)} (${esc(utilHint)})">
+                    <div class="quota-gauge-ring" style="--quota-pct:${utilPct ?? 0};--quota-color:${utilColor}">
                         <div class="quota-gauge-center">
-                            <span class="quota-gauge-pct">${esc(capacityCenter)}</span>
-                            <span class="quota-gauge-sub">livre</span>
+                            <span class="quota-gauge-pct">${esc(utilCenter)}</span>
+                            <span class="quota-gauge-sub">${esc(utilSub)}</span>
                         </div>
                     </div>
-                    <p class="quota-gauge-name">Capacidade</p>
-                    <p class="quota-gauge-reset"><i class="fas fa-layer-group" aria-hidden="true"></i> <span>${esc(capacityHint)}</span></p>
+                    <p class="quota-gauge-name">${esc(utilName)}</p>
+                    <p class="quota-gauge-reset"><i class="fas fa-microchip" aria-hidden="true"></i> <span>${esc(utilHint)}</span></p>
                 </div>
-                <div class="quota-gauge" data-kind="startup" title="Startup: ${esc(measured ? startupCenter : startupHint)}">
-                    <div class="quota-gauge-ring" style="--quota-pct:${startupPct ?? 0};--quota-color:${startupColor}">
+                <div class="quota-gauge" data-kind="gpu-temp" title="${esc(tempName)}: ${esc(tempCenter)} (${esc(tempHint)})">
+                    <div class="quota-gauge-ring" style="--quota-pct:${tempPct};--quota-color:${tempColor}">
                         <div class="quota-gauge-center">
-                            <span class="quota-gauge-pct ${measured ? 'quota-gauge-pct-sm' : 'quota-gauge-pct-pending'}">${esc(startupCenter)}</span>
-                            <span class="quota-gauge-sub">startup</span>
+                            <span class="quota-gauge-pct ${hasTemp ? 'quota-gauge-pct-sm' : 'quota-gauge-pct-pending'}">${esc(tempCenter)}</span>
+                            <span class="quota-gauge-sub">temp</span>
                         </div>
                     </div>
-                    <p class="quota-gauge-name">Prontidão</p>
-                    <p class="quota-gauge-reset"><i class="fas fa-stopwatch" aria-hidden="true"></i> <span>${esc(startupHint)}</span></p>
+                    <p class="quota-gauge-name">${esc(tempName)}</p>
+                    <p class="quota-gauge-reset"><i class="fas fa-thermometer-half" aria-hidden="true"></i> <span>${esc(tempHint)}</span></p>
                 </div>
             </div>
         </div>`;
