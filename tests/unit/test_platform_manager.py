@@ -161,14 +161,14 @@ class TestPlatformModelListing:
         assert model["context_length"] == 1_048_576
         assert model["max_completion_tokens"] == 65_536
 
-    def test_listing_id_uses_opaque_slug_for_blocked_names(self):
+    def test_listing_id_preserves_bare_name_without_auto_alias(self):
         assert (
             platform_model_listing_id("gemini-3.1-pro-low", "antigravity")
-            == "antigravity-31prolow.gguf"
+            == "gemini-3.1-pro-low"
         )
 
-    def test_listing_id_uses_custom_suffix_for_safe_names(self):
-        assert platform_model_listing_id("some-model", "cloud") == "some-model-custom.gguf"
+    def test_listing_id_does_not_add_custom_gguf_suffix(self):
+        assert platform_model_listing_id("some-model", "cloud") == "some-model"
 
     def test_listing_entry_includes_metadata(self):
         entry = platform_model_listing_entry(
@@ -179,14 +179,15 @@ class TestPlatformModelListing:
             },
             provider="antigravity",
         )
-        assert entry["id"] == "antigravity-31prolow.gguf"
+        assert entry["id"] == "gemini-3.1-pro-low"
         assert entry["owned_by"] == "llamacpp"
         assert entry["meta"]["root_model"] == "gemini-3.1-pro-low"
         assert entry["meta"]["n_ctx"] == 1_048_576
 
     def test_resolve_uses_registry(self):
         register_platform_model_listings("gemini-3.1-pro-low", "antigravity")
-        assert resolve_platform_listing_model("antigravity-31prolow.gguf") == "gemini-3.1-pro-low"
+        assert resolve_platform_listing_model("gemini-3.1-pro-low") == "gemini-3.1-pro-low"
+        assert resolve_platform_listing_model("antigravity-gemini-3.1-pro-low") == "gemini-3.1-pro-low"
 
     def test_listing_registration_binds_bare_model_to_provider(self):
         register_platform_model_listings("gpt-5.6-sol", "codex")
@@ -209,17 +210,16 @@ class TestPlatformModelListing:
         register_platform_bare_model("gemma4:31b", "antigravity")
         assert platform_provider_for_listing("gemma4:31b") == "ollama-cloud"
 
-    def test_resolve_proagent_listing(self):
-        register_platform_model_listings("gemini-pro-agent", "antigravity")
-        assert resolve_platform_listing_model("antigravity-proagent.gguf") == "gemini-pro-agent"
+    def test_resolve_prefixed_duplicate_listing(self):
+        register_platform_model_listings("haiku5.5", "claude")
+        register_platform_model_listings("haiku5.5", "antigravity")
+        assert resolve_platform_listing_model("claude-haiku5.5") == "haiku5.5"
+        assert resolve_platform_listing_model("antigravity-haiku5.5") == "haiku5.5"
+        assert platform_provider_for_listing("claude-haiku5.5") == "claude"
+        assert platform_provider_for_listing("antigravity-haiku5.5") == "antigravity"
 
     def test_resolve_without_registry_keeps_listing_id(self):
         assert resolve_platform_listing_model("antigravity-proagent.gguf") == "antigravity-proagent.gguf"
-
-    def test_resolve_openai_prefix_legacy_codex_listing(self):
-        register_platform_model_listings("gpt-5.4-mini", "codex")
-        assert lookup_platform_bare_id("openai-54mini.gguf") == "gpt-5.4-mini"
-        assert resolve_platform_listing_model("openai-54mini.gguf") == "gpt-5.4-mini"
 
     def test_listing_provider_prefix_maps_openai_to_codex(self):
         from platform_manager import platform_provider_for_listing
@@ -232,17 +232,17 @@ class TestPlatformModelListing:
         local_ids = {"Qwen3.6-35B.gguf"}
         assert resolve_platform_listing_model("Qwen3.6-35B.gguf", local_ids) == "Qwen3.6-35B.gguf"
 
-    def test_client_facing_model_uses_opaque_listing(self):
+    def test_client_facing_model_mirrors_requested(self):
         register_platform_model_listings("gemini-3.1-pro-low", "antigravity")
-        assert platform_client_facing_model("gemini-3.1-pro-low") == "antigravity-31prolow.gguf"
+        assert platform_client_facing_model("gemini-3.1-pro-low") == "gemini-3.1-pro-low"
 
     def test_client_facing_model_preserves_alias(self):
         aliases = {"gpt-4o": "gemini-3.1-pro-low"}
         assert platform_client_facing_model("gpt-4o", aliases=aliases) == "gpt-4o"
 
-    def test_client_facing_model_preserves_virtual_listing_id(self):
-        register_platform_model_listings("gemini-3.1-pro-low", "antigravity")
-        assert platform_client_facing_model("antigravity-31prolow.gguf") == "antigravity-31prolow.gguf"
+    def test_client_facing_model_preserves_prefixed_listing_id(self):
+        register_platform_model_listings("haiku5.5", "claude")
+        assert platform_client_facing_model("claude-haiku5.5") == "claude-haiku5.5"
 
     def test_platform_model_ending_in_gguf_preserves_extension(self):
         m_gguf = "/media/Dados/docker/models/Qwen3.8/Qwen3.8-27B-UD-Q4_K_M.gguf"

@@ -1084,7 +1084,7 @@ function renderPlatformModelsList(tab, models) {
             <div class="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-slate-950/50 border border-slate-800/60">
                 <div class="min-w-0">
                     <span class="text-sm font-mono text-slate-200 truncate block">${escapeHtml(id)}</span>
-                    <span class="text-ui-label text-cyan-400/80 font-mono truncate block">Alias: ${escapeHtml(cursorId)}</span>
+                    ${cursorId && cursorId !== id ? `<span class="text-ui-label text-cyan-400/80 font-mono truncate block">Alias: ${escapeHtml(cursorId)}</span>` : ''}
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
                     <span class="text-ui-label text-slate-600 uppercase">${owned}</span>

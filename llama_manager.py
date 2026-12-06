@@ -92,7 +92,9 @@ from platform_manager import (
     platform_listing_registry_populated,
     platform_model_listing_entry,
     platform_model_listing_id,
+    platform_prefixed_listing_id,
     register_platform_bare_model,
+    register_platform_listing,
     platform_provider_for_listing,
     register_platform_model_listings,
     resolve_platform_listing_model,
@@ -3079,18 +3081,21 @@ async def _aggregate_models_response(
     # listing->sidecar durante o refresh assincrono.
     platform_catalog = await _fetch_platform_model_catalog()
 
-    async def fetch_models(inst: Dict[str, Any]) -> List[Dict[str, Any]]:
+    async def fetch_models(
+        inst: Dict[str, Any],
+    ) -> Tuple[bool, str, List[Dict[str, Any]]]:
         port = inst.get("port")
-        if not port or port <= 0 or inst.get("provider") in ("generic-openai", "ollama-cloud"):
-            return []
+        is_platform = inst.get("backend_type") == "platform"
+        provider = str(inst.get("provider") or "")
+        if not port or port <= 0 or provider in ("generic-openai", "ollama-cloud"):
+            return is_platform, provider, []
         url = f"http://127.0.0.1:{port}/v1/models"
         try:
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             models = resp.json().get("data") or []
-            if inst.get("backend_type") == "platform":
+            if is_platform:
                 local_ids = _local_model_ids(instances)
-                provider = str(inst.get("provider") or "")
                 models = filter_models_for_provider(
                     models, provider, catalog_ids=_provider_catalog_ids()
                 )
@@ -3104,35 +3109,59 @@ async def _aggregate_models_response(
                         str(m.get("id") or ""), local_ids
                     )
                 ]
-            return models
+            return is_platform, provider, models
         except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
             logger.warning(
                 "Falha ao listar modelos da instancia na porta %s: %s",
                 port, exc,
             )
-            return []
+            return is_platform, provider, []
 
     results = await asyncio.gather(*(fetch_models(inst) for inst in instances))
     merged: List[Dict[str, Any]] = []
     seen_ids = set()
-    for models in results:
-        for model in models:
-            model_id = model.get("id")
-            if model_id in seen_ids:
-                continue
-            seen_ids.add(model_id)
-            merged.append(model)
+    platform_entries: List[Tuple[str, Dict[str, Any]]] = []
+    for is_platform, provider, models in results:
+        if not is_platform:
+            for model in models:
+                model_id = model.get("id")
+                if model_id in seen_ids:
+                    continue
+                seen_ids.add(model_id)
+                merged.append(model)
+        else:
+            for model in models:
+                platform_entries.append((provider, model))
     for model in await _generic_openai_models_for_listing(instances):
-        model_id = model.get("id")
-        if model_id in seen_ids:
-            continue
-        seen_ids.add(model_id)
-        merged.append(model)
+        platform_entries.append(("generic-openai", model))
     for model in await _ollama_cloud_models_for_listing(instances):
-        model_id = model.get("id")
-        if model_id in seen_ids:
+        platform_entries.append(("ollama-cloud", model))
+
+    deduped_platform: List[Tuple[str, Dict[str, Any]]] = []
+    seen_provider_models: set[Tuple[str, str]] = set()
+    providers_by_model_id: Dict[str, set[str]] = {}
+    for provider, model in platform_entries:
+        model_id = str(model.get("id") or "")
+        if not model_id:
             continue
-        seen_ids.add(model_id)
+        key = (provider, model_id)
+        if key in seen_provider_models:
+            continue
+        seen_provider_models.add(key)
+        deduped_platform.append((provider, model))
+        providers_by_model_id.setdefault(model_id, set()).add(provider)
+
+    for provider, model in deduped_platform:
+        model_id = str(model.get("id") or "")
+        if len(providers_by_model_id.get(model_id, ())) > 1 and provider:
+            prefixed_id = platform_prefixed_listing_id(model_id, provider)
+            if prefixed_id != model_id:
+                register_platform_listing(prefixed_id, model_id, provider)
+                model = {**model, "id": prefixed_id}
+        final_id = model.get("id")
+        if final_id in seen_ids:
+            continue
+        seen_ids.add(final_id)
         merged.append(model)
     return JSONResponse({"object": "list", "data": merged})
 
@@ -3547,7 +3576,7 @@ def _instance_matches_model(
             or requested_model in _ollama_cloud_model_catalog
         )
     listing = platform_model_listing_id(bare, provider)
-    if requested_model == listing:
+    if listing != bare and requested_model == listing:
         return True
     catalog_map = _provider_catalog_ids() or {}
     catalog_ids = catalog_map.get(provider, set())

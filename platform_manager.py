@@ -274,52 +274,39 @@ def _bare_platform_model_id(model_id: str) -> str:
 
 
 def platform_model_listing_id(model_id: str, provider: str = "") -> str:
-    """ID exposto em /v1/models — .gguf local; slug opaco se o Cursor bloquear o nome."""
+    """ID exposto em /v1/models — mantém o ID real sem auto-alias."""
+    bare = _bare_platform_model_id(model_id)
+    return bare or model_id
+
+
+def platform_prefixed_listing_id(model_id: str, provider: str = "") -> str:
+    """ID prefixado com o nome da plataforma para desambiguar modelos repetidos."""
     bare = _bare_platform_model_id(model_id)
     if not bare:
         return model_id
-    if _needs_cursor_safe_name(bare):
-        return f"{_cursor_safe_slug(bare, provider)}{PLATFORM_MODEL_LISTING_SUFFIX}"
-    if bare.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
+    prov = _provider_slug(provider) if (provider or "").strip() else ""
+    if not prov or bare.lower().startswith(f"{prov}-"):
         return bare
-    return f"{bare}{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
+    return f"{prov}-{bare}"
 
 
 def register_platform_model_listings(bare_id: str, provider: str = "") -> str:
-    """Registra o ID real e variantes de listagem; retorna o ID principal.
-
-    O roteador recebe aliases resolvidos para o ID real (por exemplo,
-    ``gpt-5.6-sol``), enquanto clientes como o Cursor usam o slug opaco da
-    listagem.  Ambos precisam apontar para o mesmo provedor.  ``platform`` e
-    apenas o provedor sintetico usado quando o alvo de um alias ainda nao foi
-    encontrado no catalogo e, portanto, nao deve reivindicar o ID real.
-    """
+    """Registra o ID real da plataforma e sua variante prefixada; retorna o ID real."""
     bare = _bare_platform_model_id(bare_id)
     if not bare:
         return bare_id
     if provider and provider.strip().lower() != "platform":
         register_platform_listing(bare, bare, provider)
-    primary = platform_model_listing_id(bare, provider)
-    register_platform_listing(primary, bare, provider)
-    legacy = f"{bare}{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
-    register_platform_listing(legacy, bare, provider)
-    if bare.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
-        stem = bare[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
-        register_platform_listing(stem, bare, provider)
-        register_platform_listing(
-            f"{stem}{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}",
-            bare,
-            provider,
-        )
-    prov_slug = _provider_slug(provider)
-    if prov_slug == "codex":
-        opaque = primary[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
-        if opaque.startswith("codex-"):
-            openai_listing = (
-                f"openai-{opaque[len('codex-'):]}{PLATFORM_MODEL_LISTING_SUFFIX}"
-            )
-            register_platform_listing(openai_listing, bare, provider)
-    return primary
+        if bare.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
+            stem = bare[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
+            register_platform_listing(stem, bare, provider)
+        prefixed = platform_prefixed_listing_id(bare, provider)
+        if prefixed != bare:
+            with _PLATFORM_LISTING_REGISTRY_LOCK:
+                if prefixed not in _PLATFORM_LISTING_REGISTRY:
+                    _PLATFORM_LISTING_REGISTRY[prefixed] = bare
+                    _PLATFORM_LISTING_PROVIDER_REGISTRY[prefixed] = provider
+    return bare
 
 
 def register_platform_bare_model(bare_id: str, provider: str = "") -> None:
@@ -404,17 +391,7 @@ def platform_client_facing_model(
     provider: str = "",
 ) -> str:
     """ID do campo `model` nas respostas /v1/* — espelha o que o cliente enviou."""
-    original = str(requested or "").strip()
-    if not original:
-        return original
-    if aliases and original in aliases:
-        return original
-    if is_platform_listing_id(original, local_model_ids):
-        return original
-    listing = lookup_platform_listing_id(original)
-    if listing:
-        return listing
-    return platform_model_listing_id(original, provider)
+    return str(requested or "").strip()
 
 
 def platform_listing_provider_prefix(model_name: str) -> Optional[str]:

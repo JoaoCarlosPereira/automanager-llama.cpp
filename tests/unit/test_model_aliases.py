@@ -389,3 +389,55 @@ def test_reject_removed_model_alias_does_not_reject_real_local_model(alias_cfg):
     }
     llama_manager._reject_removed_model_alias("Qwen3.gguf", instances=[local_inst])
 
+
+@patch("llama_manager._hybrid_status")
+@patch("llama_manager.client.get", new_callable=AsyncMock)
+def test_v1_models_prefixes_duplicate_models_across_platforms(mock_get, mock_status, alias_cfg):
+    clear_platform_listing_registry()
+    alias_cfg.set_model_alias("gpt-4o", None)
+    claude_inst = {
+        "port": 9101,
+        "backend_type": "platform",
+        "model": "Claude",
+        "provider": "claude",
+    }
+    antigravity_inst = {
+        "port": 9102,
+        "backend_type": "platform",
+        "model": "Antigravity",
+        "provider": "antigravity",
+    }
+    mock_status.return_value = {"instances": [claude_inst, antigravity_inst]}
+
+    def make_resp(models):
+        resp = MagicMock(spec=httpx.Response)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"object": "list", "data": models}
+        return resp
+
+    async def fake_get(url, *args, **kwargs):
+        if ":9101/" in str(url):
+            return make_resp([
+                {"id": "haiku5.5", "object": "model", "owned_by": "claude"},
+                {"id": "sonnet-unique", "object": "model", "owned_by": "claude"},
+            ])
+        return make_resp([
+            {"id": "haiku5.5", "object": "model", "owned_by": "antigravity"},
+            {"id": "gemini-3.1-pro-low", "object": "model", "owned_by": "antigravity"},
+        ])
+
+    mock_get.side_effect = fake_get
+
+    with patch("llama_manager._fetch_platform_model_catalog", new=AsyncMock(return_value={})), \
+         patch("llama_manager._provider_catalog_ids", return_value={}):
+        response = client.get("/v1/models")
+
+    assert response.status_code == 200
+    ids = [m["id"] for m in response.json()["data"]]
+    assert "claude-haiku5.5" in ids
+    assert "antigravity-haiku5.5" in ids
+    assert "haiku5.5" not in ids
+    assert "sonnet-unique" in ids
+    assert "gemini-3.1-pro-low" in ids
+
+
