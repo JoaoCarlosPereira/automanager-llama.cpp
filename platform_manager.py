@@ -395,16 +395,19 @@ def platform_client_facing_model(
 
 
 def platform_listing_provider_prefix(model_name: str) -> Optional[str]:
-    """Prefixo do slug opaco (codex-, antigravity-, openai- legado)."""
-    if not model_name.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
+    """Prefixo do slug opaco legado (codex-, antigravity-, claude-, openai-)."""
+    custom_suffix = f"{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
+    if not model_name.endswith(PLATFORM_MODEL_LISTING_SUFFIX) or model_name.endswith(custom_suffix):
         return None
     slug = model_name[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
     if "-" not in slug:
         return None
-    prefix = slug.split("-", 1)[0]
+    prefix = slug.split("-", 1)[0].lower()
     if prefix == "openai":
         return "codex"
-    return prefix
+    if prefix in {"codex", "claude", "antigravity", "cursor"}:
+        return prefix
+    return None
 
 
 def platform_provider_for_listing(model_name: str) -> Optional[str]:

@@ -227,6 +227,7 @@ class TestPlatformModelListing:
         assert platform_provider_for_listing("openai-54mini.gguf") == "codex"
         assert platform_provider_for_listing("codex-54mini.gguf") == "codex"
         assert platform_provider_for_listing("antigravity-31prolow.gguf") == "antigravity"
+        assert platform_provider_for_listing("qwen4-35b-rtx3090-custom.gguf") is None
 
     def test_resolve_skips_local_gguf_ids(self):
         local_ids = {"Qwen3.6-35B.gguf"}
