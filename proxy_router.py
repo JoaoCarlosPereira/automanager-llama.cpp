@@ -35,7 +35,11 @@ from context_optimizer import (
     derive_target_capabilities,
     resolve_model_limits,
 )
-from platform_manager import platform_provider_for_listing, resolve_platform_listing_model
+from platform_manager import (
+    platform_listing_provider_prefix,
+    platform_provider_for_listing,
+    resolve_platform_listing_model,
+)
 from schemas import (
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_MAX_PARALLEL_REQUESTS,
@@ -800,6 +804,14 @@ class ProxyRouter:
                 continue
             if self._is_expired(session, now, ttl):
                 continue
+            if (
+                session.backend_type == "platform"
+                and (
+                    platform_listing_provider_prefix(session.internal_model)
+                    or session.internal_model.endswith("-custom.gguf")
+                )
+            ):
+                continue
             self._sessions[session.affinity_key] = session
             loaded += 1
         if loaded:
@@ -1500,7 +1512,8 @@ class ProxyRouter:
                 default = self._platform_default_model(instance)
                 if default:
                     return default
-            return external_model or instance.get("model") or ""
+            resolved = resolve_platform_listing_model(external_model) if external_model else ""
+            return resolved or external_model or instance.get("model") or ""
         return instance.get("model") or ""
 
     def _ctx_per_slot(

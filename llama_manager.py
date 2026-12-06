@@ -5334,11 +5334,15 @@ async def proxy_backend_disable(
 
 def _session_view(session, backends_by_port: Dict[int, Dict[str, Any]]) -> dict:
     backend = backends_by_port.get(session.backend_port, {})
+    backend_type = getattr(session, "backend_type", None) or backend.get("backend_type")
+    internal_model = session.internal_model
+    if backend_type == "platform" and internal_model:
+        internal_model = resolve_platform_listing_model(internal_model)
     return {
         "affinity_key": session.affinity_key,
         "backend_port": session.backend_port,
         "external_model": session.external_model,
-        "internal_model": session.internal_model,
+        "internal_model": internal_model,
         "backend_id": getattr(session, "backend_id", None) or backend.get("backend_id"),
         "backend_type": getattr(session, "backend_type", None) or backend.get("backend_type"),
         "provider": getattr(session, "provider", None) or backend.get("provider"),
