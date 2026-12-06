@@ -248,9 +248,22 @@ def build_strata_launch(
         _remove_arg(args, "--kv-resident", has_value=True)
         _replace_or_append_arg(args, "--prefill", "4096")
 
-    # Share experts.bin via OS page cache so 3 concurrent instances fit in 62 GiB RAM
+    # Share experts.bin via OS page cache so 3 concurrent instances fit in 62 GiB RAM,
+    # and lock the 11.5 GiB PLE table in RAM so token generation never hits the HDD.
     _replace_or_append_arg(args, "--mmap-experts")
+    _replace_or_append_arg(args, "--ple-io", "ram")
     _replace_or_append_arg(args, "--conversation-cache-mib", "2048")
+
+    # Preserve DFlash2 tuning flags in user_args so `strata.py serve` does not
+    # reset them to its built-in defaults (--spec 6 --draft-conf 0.7).
+    user_args = list(cfg.get("user_args") or [])
+    for flag in ("--spec", "--draft-conf"):
+        if flag in args:
+            idx = args.index(flag)
+            if idx + 1 < len(args):
+                _replace_or_append_arg(user_args, flag, args[idx + 1])
+    if user_args:
+        cfg["user_args"] = user_args
 
     cfg["exe"] = exe_path
     cfg["args"] = args
