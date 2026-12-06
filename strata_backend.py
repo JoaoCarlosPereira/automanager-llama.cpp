@@ -311,10 +311,11 @@ def build_strata_launch(
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_indices) if gpu_indices else "0"
 
     warm_targets: List[str] = []
-    if "--ple-gguf" in args:
-        idx = args.index("--ple-gguf")
-        if idx + 1 < len(args):
-            warm_targets.append(args[idx + 1])
+    for flag in ("--ple-gguf", "--native"):
+        if flag in args:
+            idx = args.index(flag)
+            if idx + 1 < len(args):
+                warm_targets.append(args[idx + 1])
     if "--pack" in args:
         idx = args.index("--pack")
         if idx + 1 < len(args):
