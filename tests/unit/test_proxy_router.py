@@ -1875,3 +1875,89 @@ class TestPlanLargerWindow:
             required_capabilities={"text"},
         )
         assert plan is None
+
+    @pytest.mark.asyncio
+    async def test_generic_openai_backend_skips_cooldown_and_rate_limit(self, router):
+        generic_backend_id = "platform:generic-openai:acc1"
+
+        # mark_backend_unavailable should not put generic-openai in cooldown
+        await router.mark_backend_unavailable(
+            generic_backend_id, cooldown_seconds=60, reason="HTTP 413"
+        )
+        assert router._backend_cooldown_until(generic_backend_id) is None
+
+        # mark_backend_rate_limited should not put generic-openai in rate limit cooldown
+        await router.mark_backend_rate_limited(
+            generic_backend_id, retry_after=60
+        )
+        assert router._backend_cooldown_until(generic_backend_id) is None
+        assert router._backend_rate_limited_until(generic_backend_id) is None
+
+@pytest.mark.parametrize("model,provider", [
+    ("claude-opus-4-6", "claude"),
+    ("gpt-5.6-codex", "codex"),
+    ("gemini-2.5-pro", "antigravity"),
+])
+@pytest.mark.asyncio
+async def test_model_family_prefers_native_platform(router, proxy_config, status_holder, model, provider):
+    native = make_platform_instance(port=9101, backend_id=f"platform:{provider}", provider=provider)
+    other = make_platform_instance(port=9100, backend_id="platform:generic-openai:test", provider="generic-openai")
+    status_holder["instances"] = [make_instance(8085, MAIN_PATH), other, native]
+    proxy_config.update_platform_settings(native["backend_id"], {"proxy_eligible": True})
+    proxy_config.update_platform_settings(other["backend_id"], {"proxy_eligible": True})
+    decision = await resolve(router, body=body_with(model=model))
+    assert decision.backend_id == native["backend_id"]
+    assert decision.internal_model == model
+    await router.release(decision.backend_id)
+    fallback = await router.reassign(decision.affinity_key, exclude_backend_ids={native["backend_id"]}, reason="reassign_upstream_error")
+    assert fallback.backend_id == other["backend_id"]
+    assert fallback.internal_model == model
+
+@pytest.mark.asyncio
+async def test_alias_target_overrides_model_family(router, proxy_config, status_holder):
+    local = make_instance(8085, "models/claude-local.gguf")
+    claude = make_platform_instance(port=9100, backend_id="platform:claude-code", provider="claude")
+    status_holder["instances"] = [local, claude]
+    proxy_config.update_platform_settings("platform:claude-code", {"proxy_eligible": True})
+    plan = await router.plan_route(headers={}, body=body_with(model=local["model_path"]),
+                                   client_ip="127.0.0.1", user_agent="test", alias_target=True)
+    assert plan.decision.backend_id == router._backend_id(local)
+
+
+@pytest.mark.asyncio
+async def test_alias_target_platform_overrides_model_family(router, proxy_config, status_holder):
+    claude = make_platform_instance(port=9100, backend_id="platform:claude-code", provider="claude")
+    antigravity = make_platform_instance(port=9101, backend_id="platform:antigravity", provider="antigravity")
+    status_holder["instances"] = [claude, antigravity]
+    for instance in status_holder["instances"]:
+        proxy_config.update_platform_settings(instance["backend_id"], {"proxy_eligible": True})
+    router._requested_primary_resolver = lambda instances, model: antigravity
+    plan = await router.plan_route(headers={}, body=body_with(model="claude-opus-4-6"),
+                                   client_ip="127.0.0.1", user_agent="test", alias_target=True)
+    assert plan.decision.backend_id == antigravity["backend_id"]
+
+
+@pytest.mark.asyncio
+async def test_platform_failover_on_rate_limit_to_alternative_platform(router, proxy_config, status_holder):
+    codex = make_platform_instance(port=9100, backend_id="platform:codex", provider="codex")
+    antigravity = make_platform_instance(port=9101, backend_id="platform:google-antigravity", provider="antigravity")
+    status_holder["instances"] = [codex, antigravity]
+    proxy_config.update_platform_settings("platform:codex", {"proxy_eligible": True, "default_model": "codex-61terra.gguf"})
+    proxy_config.update_platform_settings("platform:google-antigravity", {"proxy_eligible": True, "default_model": "antigravity-55high.gguf"})
+    
+    # Initial route for gpt-6.1-sol targets codex
+    decision = await resolve(router, body=body_with(model="gpt-6.1-sol"))
+    assert decision.backend_id == "platform:codex"
+    assert decision.internal_model == "gpt-6.1-sol"
+    await router.release(decision.backend_id)
+    
+    # Mark codex rate limited (HTTP 429) and failover
+    await router.mark_backend_rate_limited("platform:codex", retry_after=3600)
+    fallback = await router.reassign(
+        decision.affinity_key,
+        exclude_backend_ids={"platform:codex"},
+        reason="reassign_upstream_error",
+    )
+    assert fallback is not None
+    assert fallback.backend_id == "platform:google-antigravity"
+    assert fallback.internal_model == "antigravity-55high.gguf"

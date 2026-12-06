@@ -20,6 +20,7 @@ through the Management API, so their cards omit the rings until a source exists.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import json
 import logging
 import secrets
@@ -408,7 +409,8 @@ def _antigravity_group_kind(group: Dict[str, Any]) -> str:
 def parse_antigravity_quota(payload: Any) -> Dict[str, Any]:
     """Parse Antigravity retrieveUserQuotaSummary groups/buckets.
 
-    Prefer the Gemini group (what the agy ``Models & Quota`` TUI shows first).
+    Prefer the Gemini group (what the agy ``Models & Quota`` TUI shows first
+    and what AutoManager routes to for Antigravity models).
     Fall back to the most depleted window across groups when Gemini is absent.
     """
     by_kind: Dict[str, Dict[str, Any]] = {}
@@ -443,22 +445,38 @@ def parse_antigravity_quota(payload: Any) -> Dict[str, Any]:
             elif slot.get(key_reset) is None and reset:
                 slot[key_reset] = reset
 
-    preferred = by_kind.get("gemini") or None
-    if preferred is None:
-        # Most depleted weekly, then session — matches routing risk.
-        candidates = [row for row in by_kind.values() if row]
-        if candidates:
-            preferred = min(
+    gemini_row = by_kind.get("gemini")
+    if gemini_row and (
+        gemini_row.get("weekly_remaining_pct") is not None
+        or gemini_row.get("session_remaining_pct") is not None
+    ):
+        focus_kind, preferred = "gemini", gemini_row
+    else:
+        # Most depleted weekly, then session — fallback when Gemini is absent.
+        candidates = [
+            (kind, row)
+            for kind, row in by_kind.items()
+            if row
+            and (
+                row.get("weekly_remaining_pct") is not None
+                or row.get("session_remaining_pct") is not None
+            )
+        ]
+        focus_kind, preferred = (
+            min(
                 candidates,
-                key=lambda row: (
-                    float(row["weekly_remaining_pct"])
-                    if row.get("weekly_remaining_pct") is not None
+                key=lambda item: (
+                    float(item[1]["weekly_remaining_pct"])
+                    if item[1].get("weekly_remaining_pct") is not None
                     else 101.0,
-                    float(row["session_remaining_pct"])
-                    if row.get("session_remaining_pct") is not None
+                    float(item[1]["session_remaining_pct"])
+                    if item[1].get("session_remaining_pct") is not None
                     else 101.0,
                 ),
             )
+            if candidates
+            else (None, None)
+        )
 
     if not preferred:
         return {
@@ -478,7 +496,85 @@ def parse_antigravity_quota(payload: Any) -> Dict[str, Any]:
         "session_reset_at": preferred.get("session_reset_at"),
         "weekly_reset_at": preferred.get("weekly_reset_at"),
         "source": "antigravity",
-        "focus_group": "gemini" if "gemini" in by_kind else "depleted",
+        "focus_group": focus_kind or ("gemini" if "gemini" in by_kind else "depleted"),
+    }
+
+
+def _reset_horizon_seconds(reset_at: Optional[str]) -> Optional[float]:
+    if not reset_at:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(reset_at).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (parsed - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def parse_antigravity_available_models_quota(payload: Any) -> Optional[Dict[str, Any]]:
+    """Extract Gemini group quota from v1internal:fetchAvailableModels."""
+    if not isinstance(payload, dict):
+        return None
+    models = payload.get("models")
+    if not isinstance(models, dict):
+        return None
+
+    best_pct: Optional[float] = None
+    best_reset: Optional[str] = None
+    for model_id, info in models.items():
+        if not isinstance(info, dict):
+            continue
+        is_gemini = (
+            "gemini" in str(model_id).lower()
+            or str(info.get("apiProvider") or "").upper() == "API_PROVIDER_GOOGLE_GEMINI"
+            or str(info.get("modelProvider") or "").upper() == "MODEL_PROVIDER_GOOGLE"
+        )
+        if not is_gemini:
+            continue
+        qinfo = info.get("quotaInfo")
+        if not isinstance(qinfo, dict):
+            continue
+        pct = _antigravity_fraction_to_pct(_antigravity_remaining_fraction(qinfo))
+        if pct is None:
+            continue
+        reset = _antigravity_bucket_reset(qinfo)
+        if best_pct is None or pct < best_pct:
+            best_pct = pct
+            best_reset = reset
+        elif best_reset is None and reset:
+            best_reset = reset
+
+    if best_pct is None:
+        return None
+
+    rounded = round(float(best_pct), 1)
+    horizon = _reset_horizon_seconds(best_reset)
+    if horizon is not None and horizon > 8 * 3600:
+        return {
+            "session_remaining_pct": None,
+            "weekly_remaining_pct": rounded,
+            "session_reset_at": None,
+            "weekly_reset_at": best_reset,
+            "source": "antigravity-models",
+            "focus_group": "gemini",
+        }
+    if rounded >= 100.0:
+        return {
+            "session_remaining_pct": 100.0,
+            "weekly_remaining_pct": 100.0,
+            "session_reset_at": best_reset,
+            "weekly_reset_at": None,
+            "source": "antigravity-models",
+            "focus_group": "gemini",
+        }
+    return {
+        "session_remaining_pct": rounded,
+        "weekly_remaining_pct": None,
+        "session_reset_at": best_reset,
+        "weekly_reset_at": None,
+        "source": "antigravity-models",
+        "focus_group": "gemini",
     }
 
 
@@ -503,6 +599,28 @@ def _find_antigravity_binary() -> Optional[Path]:
     return None
 
 
+def _extract_agy_token_email(data: Dict[str, Any]) -> Optional[str]:
+    """Extract normalized email from an antigravity-oauth-token payload."""
+    for key in ("id_token_email", "email"):
+        val = data.get(key)
+        if val and str(val).strip():
+            return str(val).strip().lower()
+    id_token = data.get("id_token")
+    if not id_token and isinstance(data.get("token"), dict):
+        id_token = data["token"].get("id_token")
+    if id_token and "." in str(id_token):
+        parts = str(id_token).split(".")
+        if len(parts) >= 2:
+            payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+            jwt_payload = json.loads(
+                base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8")
+            )
+            email = jwt_payload.get("email")
+            if email and str(email).strip():
+                return str(email).strip().lower()
+    return None
+
+
 def _get_active_agy_email() -> Optional[str]:
     for candidate in (
         Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token",
@@ -513,24 +631,17 @@ def _get_active_agy_email() -> Optional[str]:
             continue
         try:
             data = json.loads(candidate.read_text(encoding="utf-8"))
-            id_token = data.get("id_token")
-            if id_token and "." in id_token:
-                parts = id_token.split(".")
-                if len(parts) >= 2:
-                    payload_b64 = parts[1] + "=="
-                    jwt_payload = json.loads(
-                        base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8")
-                    )
-                    email = jwt_payload.get("email")
-                    if email:
-                        return str(email).strip().lower()
+            if isinstance(data, dict):
+                email = _extract_agy_token_email(data)
+                if email:
+                    return email
         except Exception:
             pass
     return None
 
 
 _AGY_CLI_LOCK = threading.Lock()
-_AGY_CLI_CACHE: Dict[str, Any] = {"result": None, "fetched_at": 0.0}
+_AGY_CLI_CACHE: Dict[str, Any] = {"result": None, "fetched_at": 0.0, "email": None}
 _AGY_CLI_MIN_INTERVAL: float = 60.0
 
 
@@ -544,16 +655,22 @@ def fetch_antigravity_cli(
     if not binary:
         return None
 
-    if auth:
+    active_email: Optional[str] = None
+    if auth is not None:
         auth_email = str(auth.get("email") or "").strip().lower()
-        if auth_email:
-            active_email = _get_active_agy_email()
-            if active_email and active_email != auth_email:
-                return None
+        active_email = _get_active_agy_email()
+        # Local `agy` CLI only reflects a single active account; do not reuse it
+        # unless we can positively confirm it matches this auth entry's email.
+        if not auth_email or not active_email or active_email != auth_email:
+            return None
 
     with _AGY_CLI_LOCK:
         now = time.time()
-        if min_interval > 0 and (now - _AGY_CLI_CACHE["fetched_at"]) < min_interval:
+        if (
+            min_interval > 0
+            and (now - _AGY_CLI_CACHE["fetched_at"]) < min_interval
+            and _AGY_CLI_CACHE.get("email") == active_email
+        ):
             cached = _AGY_CLI_CACHE.get("result")
             if cached is not None:
                 return dict(cached)
@@ -575,6 +692,7 @@ def fetch_antigravity_cli(
                 ):
                     _AGY_CLI_CACHE["result"] = dict(parsed)
                     _AGY_CLI_CACHE["fetched_at"] = time.time()
+                    _AGY_CLI_CACHE["email"] = active_email
                     return parsed
         except Exception as exc:
             logger.debug("antigravity CLI usage query failed: %s", exc)
@@ -699,6 +817,8 @@ def _preserve_account_on_error(
     for field in (
         "session_remaining_pct",
         "weekly_remaining_pct",
+        "monthly_remaining_pct",
+        "monthly_reset_at",
         "session_reset_at",
         "weekly_reset_at",
     ):
@@ -729,27 +849,23 @@ def _empty_quota(provider: str, *, error: Optional[str] = None) -> Dict[str, Any
     }
 
 
-def _account_sort_key(account: Dict[str, Any]) -> Tuple[int, float, str]:
-    """Prefer higher priority, then most depleted weekly remaining, then label."""
-    priority = int(account.get("priority") or 0)
-    weekly = account.get("weekly_remaining_pct")
-    weekly_key = float(weekly) if weekly is not None else 101.0
-    label = str(account.get("label") or account.get("auth_index") or "")
-    return (-priority, weekly_key, label.lower())
+def _account_sort_key(account: Dict[str, Any]) -> int:
+    """Prefer higher priority; preserve input order for ties."""
+    return -int(account.get("priority") or 0)
 
 
 def _merge_account_quotas(provider: str, accounts: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Keep real per-account windows; card summary follows the focused account.
 
     Focus defaults to the highest-priority account (CLIProxy routing order).
-    When priorities tie, the most depleted weekly window is preferred so the
-    card rings surface real pressure instead of a blended average.
+    Accounts with equal priority retain their original order.
     """
     details: List[Dict[str, Any]] = []
     for raw in accounts:
         session = raw.get("session_remaining_pct")
         weekly = raw.get("weekly_remaining_pct")
-        has_values = session is not None or weekly is not None
+        monthly = raw.get("monthly_remaining_pct")
+        has_values = session is not None or weekly is not None or monthly is not None
         details.append(
             {
                 "auth_index": raw.get("auth_index"),
@@ -762,6 +878,8 @@ def _merge_account_quotas(provider: str, accounts: List[Dict[str, Any]]) -> Dict
                 "weekly_remaining_pct": (
                     round(float(weekly), 1) if weekly is not None else None
                 ),
+                "monthly_remaining_pct": round(float(monthly), 1) if monthly is not None else None,
+                "monthly_reset_at": raw.get("monthly_reset_at"),
                 "session_reset_at": raw.get("session_reset_at"),
                 "weekly_reset_at": raw.get("weekly_reset_at"),
                 "available": has_values,
@@ -781,6 +899,8 @@ def _merge_account_quotas(provider: str, accounts: List[Dict[str, Any]]) -> Dict
         "available": bool(usable),
         "session_remaining_pct": focused.get("session_remaining_pct"),
         "weekly_remaining_pct": focused.get("weekly_remaining_pct"),
+        "monthly_remaining_pct": focused.get("monthly_remaining_pct"),
+        "monthly_reset_at": focused.get("monthly_reset_at"),
         "session_reset_at": focused.get("session_reset_at"),
         "weekly_reset_at": focused.get("weekly_reset_at"),
         "accounts": len(details),
@@ -803,9 +923,11 @@ class PlatformQuotaService:
         port_provider=None,
         http_client_factory=None,
         cache_ttl: float = _CACHE_TTL_SECONDS,
+        generic_accounts_provider=None,
     ) -> None:
         self._runtime_dir = Path(runtime_dir or Path(INSTALL_ROOT) / "data" / "cliproxy")
         self._port_provider = port_provider
+        self._generic_accounts_provider = generic_accounts_provider
         self._http_client_factory = http_client_factory or (
             lambda: httpx.Client(timeout=_REQUEST_TIMEOUT)
         )
@@ -826,6 +948,7 @@ class PlatformQuotaService:
         with _AGY_CLI_LOCK:
             _AGY_CLI_CACHE["result"] = None
             _AGY_CLI_CACHE["fetched_at"] = 0.0
+            _AGY_CLI_CACHE["email"] = None
         self._clear_disk_cache()
 
     def _load_disk_cache(self) -> None:
@@ -1034,11 +1157,14 @@ class PlatformQuotaService:
 
     def _refresh(self) -> Dict[str, Dict[str, Any]]:
         base = self._base_url()
-        if not base:
-            return {}
-
         with self._http_client_factory() as client:
-            files = self._list_auth_files(client, base)
+            auth_list_failed = False
+            try:
+                files = self._list_auth_files(client, base) if base else []
+            except Exception as exc:
+                logger.debug("platform auth list unavailable: %s", exc)
+                auth_list_failed = True
+                files = []
             by_provider: Dict[str, List[Dict[str, Any]]] = {
                 p: [] for p in _QUOTA_PROVIDERS
             }
@@ -1056,6 +1182,10 @@ class PlatformQuotaService:
                 auth_quota = _extract_auth_quota(auth)
 
                 if auth.get("unavailable"):
+                    status_msg = str(auth.get("status_message") or "").strip()
+                    err_msg = status_msg or (
+                        "Conta indisponível" if str(auth.get("status") or "").lower() == "error" else None
+                    )
                     base_account = {
                         "auth_index": auth.get("auth_index"),
                         "label": auth.get("email")
@@ -1067,7 +1197,7 @@ class PlatformQuotaService:
                         "weekly_remaining_pct": auth_quota.get("weekly_remaining_pct"),
                         "session_reset_at": auth_quota.get("session_reset_at"),
                         "weekly_reset_at": auth_quota.get("weekly_reset_at"),
-                        "error": None,
+                        "error": err_msg,
                     }
                     account = _preserve_account_on_error(previous, base_account)
                     by_provider[provider].append(account)
@@ -1119,11 +1249,40 @@ class PlatformQuotaService:
                     account.setdefault("priority", int(auth.get("priority") or 0))
                 by_provider[provider].append(account)
 
-            return {
+            result = {
                 provider: _merge_account_quotas(provider, accounts)
                 for provider, accounts in by_provider.items()
                 if accounts
             }
+            if auth_list_failed:
+                with self._lock:
+                    result.update({key: dict(value) for key, value in self._cache.items() if key in _QUOTA_PROVIDERS})
+            if self._generic_accounts_provider:
+                for account in self._generic_accounts_provider():
+                    if not account.is_opencode_go:
+                        continue
+                    key = f"platform:generic-openai:{account.id}"
+                    row = {"auth_index": account.id, "label": account.name}
+                    try:
+                        response = client.get(
+                            "https://opencode.ai/zen/go/v1/usage",
+                            headers={"Authorization": f"Bearer {account.api_key}", "Accept": "application/json"},
+                        )
+                        response.raise_for_status()
+                        usage = response.json().get("usage", {})
+                        for window, field in (("rolling", "session"), ("weekly", "weekly"), ("monthly", "monthly")):
+                            value = usage.get(window) or {}
+                            row[f"{field}_remaining_pct"] = (0.0 if value.get("status") == "rate-limited" else _remaining_from_used(_to_float(value.get("percent"))))
+                            row[f"{field}_reset_at"] = value.get("resetsAt")
+                        if not any(row.get(f"{field}_remaining_pct") is not None for field in ("session", "weekly", "monthly")):
+                            raise ValueError("resposta sem janelas de cota")
+                    except Exception as exc:
+                        previous = self._previous_accounts(key).get(str(account.id))
+                        status = getattr(getattr(exc, "response", None), "status_code", None)
+                        row["error"] = f"OpenCode Go: HTTP {status}" if status else "OpenCode Go: consulta de cota indisponível"
+                        row = _preserve_account_on_error(previous, row)
+                    result[key] = _merge_account_quotas(key, [row])
+            return result
 
     def _list_auth_files(self, client: httpx.Client, base: str) -> List[Dict[str, Any]]:
         resp = client.get(
@@ -1355,6 +1514,12 @@ class PlatformQuotaService:
                             parsed.get("session_remaining_pct") is not None
                             or parsed.get("weekly_remaining_pct") is not None
                         ):
+                            if parsed.get("focus_group") != "gemini":
+                                gemini_fallback = self._fetch_antigravity_gemini_models_quota(
+                                    client, base, auth_index, host, header, req_body
+                                )
+                                if gemini_fallback:
+                                    return gemini_fallback
                             return parsed
                         last_error = RuntimeError("antigravity quota empty summary")
                         continue
@@ -1365,3 +1530,29 @@ class PlatformQuotaService:
         if last_error:
             raise last_error
         raise RuntimeError("antigravity quota unavailable")
+
+    def _fetch_antigravity_gemini_models_quota(
+        self,
+        client: httpx.Client,
+        base: str,
+        auth_index: str,
+        host: str,
+        header: Dict[str, str],
+        req_body: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Fallback to fetchAvailableModels when retrieveUserQuotaSummary omits Gemini."""
+        try:
+            status, body, _ = self._api_call(
+                client,
+                base,
+                auth_index=auth_index,
+                method="POST",
+                url=f"{host}/v1internal:fetchAvailableModels",
+                header=header,
+                body=req_body,
+            )
+            if 200 <= status < 300 and isinstance(body, dict):
+                return parse_antigravity_available_models_quota(body)
+        except Exception as exc:
+            logger.debug("antigravity fetchAvailableModels fallback failed: %s", exc)
+        return None

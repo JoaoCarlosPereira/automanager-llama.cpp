@@ -1948,3 +1948,14 @@ class TestTask08ContextOptimizerIntegration:
         res3 = client.post("/messages", json=body)
         assert res3.status_code == 200
         assert mock_post.call_args[0][0] == "http://127.0.0.1:8085/v1/messages"
+
+    @patch("llama_manager._proxy_open_stream_with_retry")
+    def test_in_flight_released_on_stream_cancellation(self, mock_stream, smart_env):
+        import asyncio
+        mock_stream.side_effect = asyncio.CancelledError()
+        try:
+            client.post("/v1/chat/completions", json=chat_body(stream=True))
+        except BaseException:
+            pass
+        assert all(smart_env.router.in_flight(p) == 0 for p in (8085, 8086, 8087))
+

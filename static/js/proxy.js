@@ -1,7 +1,7 @@
 // Modo Proxy Inteligente — controles de configuração (task 07) e painel de
 // monitoramento (task 08). Consome /proxy/config, /models/proxy,
 // /proxy/status e /proxy/sessions.
-import { apiFetch, showToast, showConfirm } from './auth.js?v=4.2.54';
+import { apiFetch, showToast, showConfirm } from './auth.js?v=4.2.59';
 
 // Quota helpers vivem em models.js; import dinâmico evita ciclo proxy ↔ models.
 const QUOTA_PROVIDERS = new Set(['codex', 'claude', 'antigravity']);
@@ -9,7 +9,7 @@ let quotaHelpersPromise = null;
 
 function loadQuotaHelpers() {
     if (!quotaHelpersPromise) {
-        quotaHelpersPromise = import('./models.js?v=4.2.54').catch((err) => {
+        quotaHelpersPromise = import('./models.js?v=4.2.59').catch((err) => {
             console.debug('quota helpers:', err);
             quotaHelpersPromise = null;
             return null;
@@ -451,7 +451,7 @@ function platformQuotaGaugeHtml(kind, remainingPct, resetAt) {
     const exhausted = isQuotaExhausted(value, resetAt);
     const pct = exhausted ? 0 : (value == null ? 0 : value);
     const color = exhausted ? '#ef4444' : (value == null ? '#475569' : platformQuotaColor(kind, value));
-    const label = kind === 'weekly' ? 'Semanal' : 'Sessão';
+    const label = kind === 'weekly' ? 'Semanal' : kind === 'monthly' ? 'Mensal' : 'Sessão';
     const centerText = exhausted ? formatQuotaCountdown(resetAt) : (value == null ? '—' : `${Math.round(value)}%`);
     const subText = exhausted ? 'para reset' : 'restante';
     const pctClass = exhausted ? 'quota-gauge-pct quota-gauge-pct-countdown' : 'quota-gauge-pct';
@@ -476,31 +476,38 @@ function platformQuotaGaugeHtml(kind, remainingPct, resetAt) {
         </div>`;
 }
 
-function focusedQuotaFromMap(quota) {
+function focusedQuotaFromMap(quota, preferredAuthIndex = null) {
     if (!quota || typeof quota !== 'object') return null;
     const rows = Array.isArray(quota.account_details) ? quota.account_details : [];
     if (rows.length) {
-        const wanted = quota.focused_auth_index;
+        const wanted = preferredAuthIndex || quota.focused_auth_index;
         const match = wanted
             ? rows.find((row) => String(row.auth_index) === String(wanted))
             : null;
         return match || rows.find((row) => row.available) || rows[0];
     }
-    if (quota.weekly_remaining_pct == null && quota.session_remaining_pct == null) return null;
+    if (quota.weekly_remaining_pct == null && quota.session_remaining_pct == null && quota.monthly_remaining_pct == null) return null;
     return quota;
 }
 
-function platformQuotaGaugesHtml(provider, quota = null) {
+function platformQuotaGaugesHtml(provider, quota = null, preferredAuthIndex = null) {
     ensureProxyQuotaCountdownTicker();
-    const focused = focusedQuotaFromMap(quota);
-    const weekly = clampPct(focused?.weekly_remaining_pct ?? quota?.weekly_remaining_pct);
-    const session = clampPct(focused?.session_remaining_pct ?? quota?.session_remaining_pct);
-    const weeklyReset = focused?.weekly_reset_at || quota?.weekly_reset_at || null;
-    const sessionReset = focused?.session_reset_at || quota?.session_reset_at || null;
+    const focused = focusedQuotaFromMap(quota, preferredAuthIndex);
+    const hasFocused = !!focused;
+    const pickField = (field) => (hasFocused && Object.prototype.hasOwnProperty.call(focused, field))
+        ? (focused[field] ?? null)
+        : (quota?.[field] ?? null);
+    const weekly = clampPct(pickField('weekly_remaining_pct'));
+    const session = clampPct(pickField('session_remaining_pct'));
+    const monthly = clampPct(pickField('monthly_remaining_pct'));
+    const monthlyReset = pickField('monthly_reset_at');
+    const weeklyReset = pickField('weekly_reset_at');
+    const sessionReset = pickField('session_reset_at');
     const label = focused?.label || focused?.email || provider || 'Conta';
     const rows = Array.isArray(quota?.account_details) ? quota.account_details : [];
+    const hasValues = weekly != null || session != null || monthly != null;
     const err = focused?.error
-        ? `<p class="quota-account-error ${weekly != null || session != null ? 'is-stale' : ''}" title="${esc(focused.error)}">${esc(friendlyQuotaError(focused.error, weekly != null || session != null))}</p>`
+        ? `<p class="quota-account-error ${hasValues ? 'is-stale' : ''}" title="${esc(focused.error)}">${esc(friendlyQuotaError(focused.error, hasValues))}</p>`
         : '';
     const accountHost = rows.length > 1
         ? `<div class="quota-account-chips">${rows.map((row) => {
@@ -516,6 +523,7 @@ function platformQuotaGaugesHtml(provider, quota = null) {
             <div class="quota-gauges" aria-label="Cota semanal e de sessao">
                 ${platformQuotaGaugeHtml('weekly', weekly, weeklyReset)}
                 ${platformQuotaGaugeHtml('session', session, sessionReset)}
+                ${String(provider).startsWith('platform:generic-openai:') ? platformQuotaGaugeHtml('monthly', monthly, monthlyReset) : ''}
             </div>
         </div>`;
 }
@@ -542,13 +550,14 @@ function backendCard(backend, index) {
     const dataModelPath = backend.model_path ? ` data-model-path="${esc(backend.model_path)}"` : '';
     const dataCardId = backend.card_id ? ` data-card-id="${esc(backend.card_id)}"` : '';
     const navigationBackendId = backend.config_backend_id || backend.backend_id || '';
-    const showQuota = isPlatform && QUOTA_PROVIDERS.has(provider);
+    const quotaKey = backend.quota_key || provider;
+    const showQuota = isPlatform && (QUOTA_PROVIDERS.has(provider) || !!backend.quota_key);
     const showLocalGauges = !isPlatform;
     const accent = showQuota ? provider : (isPlatform ? 'platform' : 'local');
     const activeLabel = `${esc(backend.in_flight)}/${esc(backend.effective_parallel ?? backend.max_parallel)}`;
     const workerCount = Array.isArray(backend.grouped_ids) ? backend.grouped_ids.length : 1;
     const gaugesBlock = showQuota
-        ? platformQuotaGaugesHtml(provider, lastProxyQuotas[provider] || null)
+        ? platformQuotaGaugesHtml(quotaKey, lastProxyQuotas[quotaKey] || null)
         : (showLocalGauges ? localGaugesHtml(backend) : '');
 
     // Rodapé curto e uniforme — GPU longa fica no meta/subtitle, nao no footer.
@@ -636,7 +645,7 @@ function backendCard(backend, index) {
     // Shell síncrono; percentuais reais entram via applyAllQuotaShells após o render.
     return `
         <div class="platform-quota-shell proxy-quota-shell quota-unknown"
-             data-quota-provider="${esc(provider)}"
+             data-quota-provider="${esc(quotaKey)}"
              title="Cota semanal e sessao 5h">
             ${cardHtml}
         </div>`;
@@ -652,14 +661,25 @@ function formatLocalDateTime(iso) {
     return date.toLocaleString('pt-BR');
 }
 
-function sessionRow(session) {
+function sessionDestination(session, backends) {
+    if (session.provider === 'generic-openai') {
+        const backend = (backends || []).find((item) => item.backend_id === session.backend_id);
+        return backend?.model || session.backend_id || 'API genérica';
+    }
+    if (session.backend_type === 'platform' || session.provider) {
+        return session.provider || session.backend_id || 'Plataforma';
+    }
+    return session.gpu || 'Local';
+}
+
+function sessionRow(session, backends) {
     const label = session.detected_tag || session.affinity_key;
     const lastUsed = formatLocalDateTime(session.last_used_at);
     const tokens = session.tokens_processed ? ` · ${session.tokens_processed} tokens` : '';
     return `
     <div class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-slate-900/50 border border-slate-800/60" data-proxy-session="${esc(session.affinity_key)}">
         <div class="min-w-0">
-            <p class="text-ui-body-sm font-bold text-slate-200 truncate">${esc(label)} <span class="text-slate-500 font-normal">→ ${esc(session.gpu || '?')} / ${esc(session.internal_model)}</span></p>
+            <p class="text-ui-body-sm font-bold text-slate-200 truncate">${esc(label)} <span class="text-slate-500 font-normal">→ ${esc(sessionDestination(session, backends))} / ${esc(session.internal_model)}</span></p>
             <p class="text-ui-label text-slate-500 font-mono truncate">${esc(session.affinity_key)} · ${esc(session.request_count)} requisição(ões)${esc(tokens)} · ${esc(lastUsed)}</p>
         </div>
         <div class="flex items-center gap-1 shrink-0">
@@ -851,7 +871,10 @@ function groupBackends(backends) {
 
     for (const b of backends) {
         if (b.backend_type === 'platform' && b.model) {
-            const key = `platform:${b.model}`;
+            // Sidecar integrations share a port, but remain distinct providers.
+            // Grouping by model alone can label an OpenCode Go model as Codex
+            // when both providers expose the same model ID.
+            const key = `platform:${String(b.provider || '').toLowerCase()}:${b.model}`;
             if (groups.has(key)) {
                 const group = groups.get(key);
                 group.in_flight += b.in_flight;
@@ -913,7 +936,7 @@ function backendStableKey(backend) {
 }
 
 function backendsSignature(grouped) {
-    return grouped.map((b) => backendStableKey(b)).join('|');
+    return grouped.map((b) => `${backendStableKey(b)}:${b.quota_key || ''}`).join('|');
 }
 
 function findBackendCard(listEl, backend, index) {
@@ -974,8 +997,9 @@ function patchPlatformGauges(shellOrCard, provider, quota) {
     const card = root.querySelector?.('.proxy-backend-card') || shellOrCard;
     const accounts = card.querySelector('.quota-accounts-host');
     const gauges = card.querySelector('.quota-gauges-host');
+    const preferredAuthIndex = root?.dataset?.focusedAuthIndex || null;
     const tmp = document.createElement('div');
-    tmp.innerHTML = platformQuotaGaugesHtml(provider, quota);
+    tmp.innerHTML = platformQuotaGaugesHtml(provider, quota, preferredAuthIndex);
     const nextAccounts = tmp.querySelector('.quota-accounts-host');
     const nextGauges = tmp.querySelector('.quota-gauges-host');
     if (accounts && nextAccounts) accounts.replaceWith(nextAccounts);
@@ -1025,12 +1049,13 @@ function patchBackendCard(card, backend, index, quotas) {
         }
         return;
     }
-    if (QUOTA_PROVIDERS.has(provider)) {
+    if (QUOTA_PROVIDERS.has(provider) || backend.quota_key) {
+        const quotaKey = backend.quota_key || provider;
         const shell = card.closest('.platform-quota-shell') || card.parentElement;
-        patchPlatformGauges(shell || card, provider, quotas[provider] || null);
+        patchPlatformGauges(shell || card, quotaKey, quotas[quotaKey] || null);
         if (shell?.classList) {
-            const q = quotas[provider];
-            const available = !!(q && (q.available || q.session_remaining_pct != null || q.weekly_remaining_pct != null));
+            const q = quotas[quotaKey];
+            const available = !!(q && (q.available || q.session_remaining_pct != null || q.weekly_remaining_pct != null || q.monthly_remaining_pct != null));
             shell.classList.toggle('quota-unknown', !available);
         }
     }
@@ -1095,12 +1120,12 @@ function render(status, sessions) {
     if (sessionsEl) {
         const keysSig = sessions.map((s) => s.affinity_key).join('|');
         const liveSig = sessions.map((s) => (
-            `${s.affinity_key}:${s.request_count}:${s.tokens_processed || 0}:${s.last_used_at || ''}:${s.internal_model || ''}`
+            `${s.affinity_key}:${s.request_count}:${s.tokens_processed || 0}:${s.last_used_at || ''}:${s.internal_model || ''}:${s.provider || ''}:${s.backend_id || ''}:${s.backend_type || ''}:${s.gpu || ''}:${sessionDestination(s, status.backends)}`
         )).join('|');
         if (sessionsEl.dataset.sessionsKeys !== keysSig) {
             sessionsEl.dataset.sessionsKeys = keysSig;
             sessionsEl.dataset.sessionsLive = liveSig;
-            sessionsEl.innerHTML = sessions.map(sessionRow).join('')
+            sessionsEl.innerHTML = sessions.map((session) => sessionRow(session, status.backends)).join('')
                 || '<p class="text-ui-label text-slate-600">Nenhuma sessão ativa.</p>';
             bindSessionActions();
         } else if (sessionsEl.dataset.sessionsLive !== liveSig) {
@@ -1113,7 +1138,7 @@ function render(status, sessions) {
                 const title = row.querySelector('.text-ui-body-sm');
                 if (title) {
                     const label = session.detected_tag || session.affinity_key;
-                    title.innerHTML = `${esc(label)} <span class="text-slate-500 font-normal">→ ${esc(session.gpu || '?')} / ${esc(session.internal_model)}</span>`;
+                    title.innerHTML = `${esc(label)} <span class="text-slate-500 font-normal">→ ${esc(sessionDestination(session, status.backends))} / ${esc(session.internal_model)}</span>`;
                 }
                 const meta = row.querySelector('.text-ui-label');
                 if (meta) {

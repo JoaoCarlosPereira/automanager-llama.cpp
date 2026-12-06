@@ -1,5 +1,5 @@
-import { state } from './state.js?v=4.2.54';
-import { apiFetch, sessionExpiredHandled, showToast, showConfirm, showPrompt } from './auth.js?v=4.2.54';
+import { state } from './state.js?v=4.2.59';
+import { apiFetch, sessionExpiredHandled, showToast, showConfirm, showPrompt } from './auth.js?v=4.2.59';
 import {
     getContextSize, setContextSize, resetToDefaults, applyGpuWeightsToUI,
     updateTotal, hideAutoBalanceCapacityAlert, showAutoBalanceCapacityAlert,
@@ -23,7 +23,7 @@ import {
     detectTurboquantPreset,
     getEffectiveCacheTypes,
     isTurboquantBin,
-} from './gpu.js?v=4.2.54';
+} from './gpu.js?v=4.2.59';
 
 const tabLogHeightObservers = new Map();
 let tabLogHeightResizeTimer = null;
@@ -92,10 +92,16 @@ if (typeof window !== 'undefined') {
             render().catch(() => {});
         });
     }, true);
+
+    window.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'cliproxy_auth_complete') {
+            pollCliproxyAuthSession();
+        }
+    });
 }
-import { setProxyPrimary, setProxyEligible, setProxyMaxParallel } from './proxy.js?v=4.2.54';
-import { attachTabLogs, detachTabLogs } from './metrics.js?v=4.2.54';
-import { checkForUpdates } from './version.js?v=4.2.54';
+import { setProxyPrimary, setProxyEligible, setProxyMaxParallel } from './proxy.js?v=4.2.59';
+import { attachTabLogs, detachTabLogs } from './metrics.js?v=4.2.59';
+import { checkForUpdates } from './version.js?v=4.2.59';
 
 // --- TAB MANAGEMENT ---
 
@@ -195,12 +201,14 @@ function quotaAccountRows(quota) {
     if (rows.length) return rows;
     const weekly = clampQuotaPct(quota?.weekly_remaining_pct);
     const session = clampQuotaPct(quota?.session_remaining_pct);
-    if (weekly == null && session == null) return [];
+    const monthly = clampQuotaPct(quota?.monthly_remaining_pct);
+    if (weekly == null && session == null && monthly == null) return [];
     return [{
         auth_index: quota?.focused_auth_index || 'default',
         label: quota?.label || 'Conta',
         weekly_remaining_pct: weekly,
         session_remaining_pct: session,
+        monthly_remaining_pct: monthly,
         available: true,
     }];
 }
@@ -220,15 +228,20 @@ function normalizeQuota(quota, preferredAuthIndex = null) {
     if (!quota || typeof quota !== 'object') return null;
     const focused = focusedQuotaAccount(quota, preferredAuthIndex);
     if (!focused) return null;
+    const accountReset = (field, fallbackField) => Object.prototype.hasOwnProperty.call(focused, field)
+        ? (focused[field] || null)
+        : (quota[fallbackField] || null);
     const weekly = clampQuotaPct(focused.weekly_remaining_pct);
     const session = clampQuotaPct(focused.session_remaining_pct);
-    if (weekly == null && session == null && !focused.available) return null;
+    if (weekly == null && session == null && focused.monthly_remaining_pct == null && !focused.available) return null;
     return {
         weekly,
         session,
-        weeklyReset: focused.weekly_reset_at || quota.weekly_reset_at || null,
-        sessionReset: focused.session_reset_at || quota.session_reset_at || null,
-        available: focused.available !== false && (weekly != null || session != null),
+        monthly: clampQuotaPct(focused.monthly_remaining_pct),
+        monthlyReset: accountReset('monthly_reset_at', 'monthly_reset_at'),
+        weeklyReset: accountReset('weekly_reset_at', 'weekly_reset_at'),
+        sessionReset: accountReset('session_reset_at', 'session_reset_at'),
+        available: focused.available !== false && (weekly != null || session != null || focused.monthly_remaining_pct != null),
         label: focused.label || focused.email || 'Conta',
         authIndex: focused.auth_index || null,
         accounts: quotaAccountRows(quota),
@@ -241,10 +254,12 @@ function formatQuotaPct(value) {
 }
 
 function shortAccountLabel(label) {
-    const text = String(label || 'conta').trim();
+    let text = String(label || 'conta').trim();
     if (!text) return 'conta';
-    if (text.includes('@')) return text;
-    return text.replace(/\.json$/i, '').replace(/^(claude|codex|antigravity|gemini)-/i, '');
+    text = text.replace(/\.json$/i, '');
+    text = text.replace(/^(claude|codex|antigravity|cursor|gemini)-[a-f0-9]+-/i, '');
+    text = text.replace(/^(claude|codex|antigravity|cursor|gemini)-/i, '');
+    return text || 'conta';
 }
 
 function isQuotaExhausted(remainingPct, resetAt) {
@@ -300,7 +315,7 @@ function buildQuotaGaugeHtml(kind, remainingPct, resetAt) {
     const exhausted = isQuotaExhausted(remainingPct, resetAt);
     const pct = exhausted ? 0 : (value == null ? 0 : value);
     const color = exhausted ? '#ef4444' : (value == null ? '#475569' : quotaColor(kind, value));
-    const label = kind === 'weekly' ? 'Semanal' : 'Sessão';
+    const label = kind === 'weekly' ? 'Semanal' : kind === 'monthly' ? 'Mensal' : 'Sessão';
     const centerText = exhausted ? formatQuotaCountdown(resetAt) : formatQuotaPct(value);
     const subText = exhausted ? 'para reset' : 'restante';
     const pctClass = exhausted ? 'quota-gauge-pct quota-gauge-pct-countdown' : 'quota-gauge-pct';
@@ -331,6 +346,7 @@ export function buildQuotaGaugesHtml(quota, focusedAuthIndex = null) {
         <div class="quota-gauges" aria-label="Cota semanal e de sessao">
             ${buildQuotaGaugeHtml('weekly', normalized?.weekly, normalized?.weeklyReset)}
             ${buildQuotaGaugeHtml('session', normalized?.session, normalized?.sessionReset)}
+            ${String(quota?.provider || '').startsWith('platform:generic-openai:') ? buildQuotaGaugeHtml('monthly', normalized?.monthly, normalized?.monthlyReset) : ''}
         </div>`;
 }
 
@@ -342,7 +358,7 @@ function buildQuotaAccountsHtml(quota, focusedAuthIndex = null) {
     const focus = focusedAuthIndex || quota?.focused_auth_index || rows[0]?.auth_index;
     const focusedRow = rows.find((row) => String(row.auth_index) === String(focus)) || rows[0];
     const hasValues = focusedRow
-        && (focusedRow.weekly_remaining_pct != null || focusedRow.session_remaining_pct != null);
+        && (focusedRow.weekly_remaining_pct != null || focusedRow.session_remaining_pct != null || focusedRow.monthly_remaining_pct != null);
     const errText = focusedRow?.error
         ? (() => {
             const raw = String(focusedRow.error || '');
@@ -440,7 +456,7 @@ function updateQuotaGauge(root, kind, remainingPct, resetAt) {
     if (iconEl) {
         iconEl.className = `fas ${exhausted ? 'fa-hourglass-half' : 'fa-clock'}`;
     }
-    const label = kind === 'weekly' ? 'Semanal' : 'Sessão';
+    const label = kind === 'weekly' ? 'Semanal' : kind === 'monthly' ? 'Mensal' : 'Sessão';
     gauge.title = `${label}: ${exhausted ? 'Esgotado (reset em ' + centerText + ')' : formatQuotaPct(value) + ' restante'}`;
 }
 
@@ -457,6 +473,7 @@ function applyQuotaRings(shell, quota) {
 
     shell.classList.toggle('quota-unknown', !hasReal);
     shell.classList.toggle('quota-multi-account', multiAccount);
+    if (multiAccount) ensurePlatformQuotaRotation();
 
     if (gaugesHost) {
         if (!gaugesHost.querySelector('.quota-gauges')) {
@@ -464,6 +481,7 @@ function applyQuotaRings(shell, quota) {
         } else {
             updateQuotaGauge(gaugesHost, 'weekly', normalized?.weekly, normalized?.weeklyReset);
             updateQuotaGauge(gaugesHost, 'session', normalized?.session, normalized?.sessionReset);
+            updateQuotaGauge(gaugesHost, 'monthly', normalized?.monthly, normalized?.monthlyReset);
         }
     }
 
@@ -534,7 +552,12 @@ export function wrapProxyBackendWithQuota(cardHtml, provider = '', quota = null)
 function quotaByProviderMap() {
     const map = {};
     for (const platform of state.lastPlatformList || []) {
-        if (platform?.provider && platform.quota) {
+        if (!platform?.quota) continue;
+        if (platform.backend_id) {
+            map[String(platform.backend_id).toLowerCase()] = platform.quota;
+            map[String(platform.backend_id)] = platform.quota;
+        }
+        if (platform.provider) {
             map[String(platform.provider).toLowerCase()] = platform.quota;
         }
     }
@@ -547,16 +570,19 @@ export function applyAllQuotaShells(quotas = null) {
         // Mantém state alinhado ao cache empurrado por /proxy/status (~3s).
         const platforms = (state.lastPlatformList || []).map((platform) => {
             const provider = platform?.provider;
-            if (!provider || !quotas[provider]) return platform;
-            return { ...platform, quota: quotas[provider] };
+            const key = platform?.backend_id;
+            const quota = quotas[key] || quotas[provider];
+            if (!quota) return platform;
+            return { ...platform, quota };
         });
         state.lastPlatformList = platforms;
         state.platforms = platforms;
     }
     if (typeof document === 'undefined') return;
     document.querySelectorAll('.platform-quota-shell[data-quota-provider]').forEach((shell) => {
-        const provider = String(shell.dataset.quotaProvider || '').toLowerCase();
-        applyQuotaRings(shell, map[provider] || null);
+        const rawProvider = String(shell.dataset.quotaProvider || '');
+        const provider = rawProvider.toLowerCase();
+        applyQuotaRings(shell, map[rawProvider] || map[provider] || null);
     });
 }
 
@@ -570,8 +596,10 @@ export async function refreshPlatformQuotas({ force = false } = {}) {
         const quotas = data.quotas || {};
         const platforms = (state.lastPlatformList || []).map((platform) => {
             const provider = platform.provider;
-            if (!provider || !quotas[provider]) return platform;
-            return { ...platform, quota: quotas[provider] };
+            const key = platform?.backend_id;
+            const quota = quotas[key] || quotas[provider];
+            if (!quota) return platform;
+            return { ...platform, quota };
         });
         state.lastPlatformList = platforms;
         state.platforms = platforms;
@@ -672,14 +700,15 @@ function platformAuthClass(platform) {
 }
 
 function buildPlatformAuthButton(platform, safeBackendId) {
-    if (platform.provider !== 'generic-openai' && platform.provider !== 'ollama-cloud' && (!platform.detected || platform.cliproxy_detected === false)) return '';
+    if (platform.provider !== 'generic-openai' && platform.provider !== 'ollama-cloud' && !platform.cliproxy_detected) return '';
     const auth = platform.cliproxy_auth || {};
     const provider = platform.provider || '';
-    const label = auth.authenticated || (provider === 'generic-openai' && (auth.accounts || []).length > 0) ? 'Gerenciar Contas' : 'Autenticar';
+    const isAuthed = !!auth.authenticated || (provider === 'generic-openai' && (auth.accounts || []).length > 0);
+    const label = isAuthed ? 'Gerenciar Contas' : 'Autenticar';
     const displayName = platform.display_name || platform.name || provider;
 
     let action = 'startCliproxyAuth';
-    let args = `'${safeBackendId}', '${jsString(provider)}', '${jsString(displayName)}'`;
+    let args = `'${safeBackendId}', '${jsString(provider)}', '${jsString(displayName)}', ${!isAuthed}`;
 
     if (provider === 'ollama-cloud') {
         action = 'manageOllamaCloudAuth';
@@ -1368,8 +1397,8 @@ export function populatePlatformTab(tabId, backendId, detail = null) {
                     <span class="block truncate text-slate-400">${escapeHtml(account.label || account.id)}</span>
                     ${account.api_key ? `<span class="block truncate text-slate-600">${escapeHtml(account.api_key)}</span>` : ''}
                 </span>
-                <button type="button" class="ollama-account-delete w-7 h-7 shrink-0 rounded bg-red-600/10 text-red-400 hover:bg-red-600/20" data-account-id="${escapeHtml(account.id)}" title="Apagar credencial" aria-label="Apagar credencial">
-                    <i class="fas fa-trash-alt"></i>
+                <button type="button" class="ollama-account-delete w-7 h-7 shrink-0 rounded bg-red-600/10 text-red-400 hover:bg-red-600/20 flex items-center justify-center transition-colors" data-account-id="${escapeHtml(account.id)}" title="Apagar credencial" aria-label="Apagar credencial">
+                    <i class="fas fa-trash-alt text-xs"></i>
                 </button>
             </li>`).join('');
         accountsEl.querySelectorAll('.ollama-account-delete').forEach(button => {
@@ -1377,19 +1406,47 @@ export function populatePlatformTab(tabId, backendId, detail = null) {
                 deleteOllamaCloudAccount(button.dataset.accountId, backendId, tab.id);
             });
         });
-    } else if (accounts.length > 1 && REORDERABLE_PLATFORM_PROVIDERS.has(platform.provider)) {
-        accountsEl.innerHTML = accounts.map((name, index) => `
+    } else if (platform.provider === 'generic-openai' && accountDetails.length) {
+        accountsEl.innerHTML = accountDetails.map(account => `
             <li class="flex items-center gap-2 rounded-lg border border-slate-800/60 bg-slate-950/40 px-2 py-1.5">
-                <span class="w-4 shrink-0 text-center text-slate-600">${index + 1}</span>
                 <i class="fas fa-user-circle text-slate-600 shrink-0"></i>
-                <span class="min-w-0 flex-1 truncate" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-                <button type="button" class="platform-account-move w-7 h-7 shrink-0 rounded border border-slate-700 text-slate-400 hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none" data-account="${escapeHtml(name)}" data-direction="-1" title="Usar antes" aria-label="Subir prioridade" ${index === 0 ? 'disabled' : ''}>
-                    <i class="fas fa-chevron-up"></i>
-                </button>
-                <button type="button" class="platform-account-move w-7 h-7 shrink-0 rounded border border-slate-700 text-slate-400 hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none" data-account="${escapeHtml(name)}" data-direction="1" title="Usar depois" aria-label="Descer prioridade" ${index === accounts.length - 1 ? 'disabled' : ''}>
-                    <i class="fas fa-chevron-down"></i>
+                <span class="min-w-0 flex-1 truncate">
+                    <span class="block truncate text-slate-300 font-bold">${escapeHtml(account.label || account.id)}</span>
+                    ${account.base_url ? `<span class="block truncate text-[11px] text-slate-500">${escapeHtml(account.base_url)}</span>` : ''}
+                </span>
+                <button type="button" class="generic-openai-tab-account-delete w-7 h-7 shrink-0 rounded bg-red-600/10 text-red-400 hover:bg-red-600/20 flex items-center justify-center transition-colors" data-account-id="${escapeHtml(account.id)}" data-account-name="${escapeHtml(account.label || account.id)}" title="Excluir conta" aria-label="Excluir conta">
+                    <i class="fas fa-trash-alt text-xs"></i>
                 </button>
             </li>`).join('');
+        accountsEl.querySelectorAll('.generic-openai-tab-account-delete').forEach(button => {
+            button.addEventListener('click', () => {
+                deleteGenericOpenAIAccount(button.dataset.accountId, button.dataset.accountName, tab.id);
+            });
+        });
+    } else if (accounts.length > 0 && REORDERABLE_PLATFORM_PROVIDERS.has(platform.provider)) {
+        accountsEl.innerHTML = accounts.map((name, index) => {
+            const shortLabel = shortAccountLabel(name);
+            const moveButtons = accounts.length > 1 ? `
+                <button type="button" class="platform-account-move w-7 h-7 shrink-0 rounded border border-slate-700 text-slate-400 hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none flex items-center justify-center transition-colors" data-account="${escapeHtml(name)}" data-direction="-1" title="Usar antes" aria-label="Subir prioridade" ${index === 0 ? 'disabled' : ''}>
+                    <i class="fas fa-chevron-up text-xs"></i>
+                </button>
+                <button type="button" class="platform-account-move w-7 h-7 shrink-0 rounded border border-slate-700 text-slate-400 hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none flex items-center justify-center transition-colors" data-account="${escapeHtml(name)}" data-direction="1" title="Usar depois" aria-label="Descer prioridade" ${index === accounts.length - 1 ? 'disabled' : ''}>
+                    <i class="fas fa-chevron-down text-xs"></i>
+                </button>
+            ` : '';
+            const orderNum = accounts.length > 1 ? `<span class="w-4 shrink-0 text-center text-slate-600">${index + 1}</span>` : '';
+            return `
+                <li class="flex items-center gap-2 rounded-lg border border-slate-800/60 bg-slate-950/40 px-2 py-1.5">
+                    ${orderNum}
+                    <i class="fas fa-user-circle text-slate-600 shrink-0"></i>
+                    <span class="min-w-0 flex-1 truncate" title="${escapeHtml(name)}">${escapeHtml(shortLabel)}</span>
+                    ${moveButtons}
+                    <button type="button" class="platform-account-delete w-7 h-7 shrink-0 rounded bg-red-600/10 text-red-400 hover:bg-red-600/20 flex items-center justify-center transition-colors" data-account="${escapeHtml(name)}" data-provider="${escapeHtml(platform.provider)}" title="Remover conta" aria-label="Remover conta">
+                        <i class="fas fa-trash-alt text-xs"></i>
+                    </button>
+                </li>
+            `;
+        }).join('');
         accountsEl.querySelectorAll('.platform-account-move').forEach(button => {
             button.addEventListener('click', () => {
                 reorderPlatformAccount(
@@ -1400,6 +1457,11 @@ export function populatePlatformTab(tabId, backendId, detail = null) {
                     button.dataset.account,
                     Number(button.dataset.direction),
                 );
+            });
+        });
+        accountsEl.querySelectorAll('.platform-account-delete').forEach(button => {
+            button.addEventListener('click', () => {
+                deleteCliproxyAccount(backendId, button.dataset.provider, button.dataset.account, tab.id);
             });
         });
     } else {
@@ -1420,7 +1482,7 @@ export function populatePlatformTab(tabId, backendId, detail = null) {
         ? `Métodos: ${methods.join(', ')} (padrão: ${auth.default_method || 'oauth'})`
         : 'Métodos de login não disponíveis';
 
-    const limitsInfo = PLATFORM_LIMITS_INFO[platform.provider] || 'Limites definidos pela conta autenticada no provedor cloud.';
+    const limitsInfo = platform.limits_info || PLATFORM_LIMITS_INFO[platform.provider] || 'Limites definidos pela conta autenticada no provedor cloud.';
     tab.querySelector('.platform-limits-info').textContent = limitsInfo;
     tab.querySelector('.platform-limits-parallel').textContent = String(
         pCfg.max_parallel_requests || platform.max_parallel_requests || 1
@@ -3136,6 +3198,8 @@ export async function stopPlatform(backendId) {
     await platformAction(backendId, 'stop');
 }
 
+let currentCliproxyAuthUrl = '';
+
 function cliproxyAuthElements() {
     return {
         modal: document.getElementById('cliproxy-auth-modal'),
@@ -3145,21 +3209,25 @@ function cliproxyAuthElements() {
         deviceBox: document.getElementById('cliproxy-auth-device'),
         deviceCode: document.getElementById('cliproxy-auth-device-code'),
         deviceUrl: document.getElementById('cliproxy-auth-device-url'),
+        deviceIframe: document.getElementById('cliproxy-auth-device-iframe'),
         oauthBox: document.getElementById('cliproxy-auth-oauth'),
         oauthUrl: document.getElementById('cliproxy-auth-oauth-url'),
+        oauthIframe: document.getElementById('cliproxy-auth-oauth-iframe'),
         instructions: document.getElementById('cliproxy-auth-instructions'),
         callbackBox: document.getElementById('cliproxy-auth-callback-box'),
         callbackInput: document.getElementById('cliproxy-auth-callback-input'),
         callbackBtn: document.getElementById('cliproxy-auth-callback-btn'),
         log: document.getElementById('cliproxy-auth-log'),
         cancelBtn: document.getElementById('cliproxy-auth-cancel-btn'),
+        importContainer: document.getElementById('cliproxy-auth-import-container'),
+        importJsonInput: document.getElementById('cliproxy-auth-import-json'),
     };
 }
 
 function resetCliproxyAuthModal() {
     const els = cliproxyAuthElements();
     if (!els.modal) return;
-    els.status.textContent = 'Preparando autenticacao...';
+    els.status.innerHTML = '<i class="fas fa-circle-notch fa-spin text-amber-400 text-xs"></i> Preparando autenticação interna...';
     els.deviceBox.classList.add('hidden');
     els.oauthBox.classList.add('hidden');
     if (els.callbackBox) els.callbackBox.classList.add('hidden');
@@ -3169,11 +3237,16 @@ function resetCliproxyAuthModal() {
     if (els.callbackInput) els.callbackInput.value = '';
     if (els.callbackBtn) els.callbackBtn.disabled = false;
     els.deviceCode.textContent = '';
+    if (els.deviceIframe) els.deviceIframe.src = 'about:blank';
+    if (els.oauthIframe) els.oauthIframe.src = 'about:blank';
+    if (els.importContainer) els.importContainer.classList.add('hidden');
+    if (els.importJsonInput) els.importJsonInput.value = '';
     els.deviceUrl.textContent = '';
     els.deviceUrl.href = '#';
     els.oauthUrl.textContent = '';
     els.oauthUrl.href = '#';
     els.instructions.textContent = '';
+    currentCliproxyAuthUrl = '';
 }
 
 export function closeCliproxyAuthModal() {
@@ -3182,7 +3255,13 @@ export function closeCliproxyAuthModal() {
         cliproxyAuthPollTimer = null;
     }
     cliproxyAuthSessionId = null;
+    currentCliproxyBackendId = null;
+    currentCliproxyProvider = null;
+    currentCliproxyDisplayName = null;
+    currentCliproxyAuthUrl = '';
     const els = cliproxyAuthElements();
+    if (els.deviceIframe) els.deviceIframe.src = 'about:blank';
+    if (els.oauthIframe) els.oauthIframe.src = 'about:blank';
     if (els.modal) {
         els.modal.classList.add('hidden');
         els.modal.classList.remove('flex');
@@ -3194,30 +3273,46 @@ function renderCliproxyAuthSession(session) {
     if (!els.modal || !session) return;
 
     const statusText = {
-        pending: 'Gerando instrucoes de autenticacao...',
-        waiting: 'Aguardando voce concluir o login no navegador.',
-        waiting_callback: 'Abra o link, faca login e cole a URL de callback abaixo.',
-        completed: 'Autenticacao concluida com sucesso.',
-        failed: 'Falha na autenticacao.',
-        cancelled: 'Autenticacao cancelada.',
+        pending: 'Iniciando autenticação interna...',
+        waiting: 'Conclua a autorização abaixo.',
+        waiting_callback: 'Aguardando confirmação do login...',
+        completed: 'Autenticação concluída com sucesso.',
+        failed: 'Falha na autenticação.',
+        cancelled: 'Autenticação cancelada.',
     };
-    els.status.textContent = session.error || statusText[session.status] || session.status_message || session.callback_hint || 'Processando...';
+    const iconClass = session.status === 'completed'
+        ? 'fa-check-circle text-emerald-400'
+        : session.status === 'failed'
+        ? 'fa-times-circle text-red-400'
+        : 'fa-circle-notch fa-spin text-amber-400';
+
+    const msg = session.error || statusText[session.status] || session.status_message || session.callback_hint || 'Processando...';
+    els.status.innerHTML = `<i class="fas ${iconClass} text-xs"></i> <span>${escapeHtml(msg)}</span>`;
 
     if (session.device_code) {
         els.deviceBox.classList.remove('hidden');
+        els.oauthBox.classList.add('hidden');
         els.deviceCode.textContent = session.device_code;
+        currentCliproxyAuthUrl = session.auth_url || '';
         if (session.auth_url) {
             els.deviceUrl.href = session.auth_url;
-            els.deviceUrl.textContent = session.auth_url;
+            els.deviceUrl.textContent = 'Ou acesse diretamente: ' + session.auth_url;
+            els.deviceUrl.classList.remove('hidden');
+        } else {
+            els.deviceUrl.classList.add('hidden');
         }
     } else if (session.auth_url) {
         els.oauthBox.classList.remove('hidden');
+        els.deviceBox.classList.add('hidden');
+        currentCliproxyAuthUrl = session.auth_url || '';
         els.oauthUrl.href = session.auth_url;
-        els.oauthUrl.textContent = session.auth_url;
+        els.oauthUrl.textContent = 'Ou acesse diretamente: ' + session.auth_url;
+        els.oauthUrl.classList.remove('hidden');
         if ((session.instructions || []).length) {
             els.instructions.textContent = session.instructions.join('\n');
+            els.instructions.classList.remove('hidden');
         }
-        if (session.needs_callback && els.callbackBox) {
+        if (els.callbackBox) {
             els.callbackBox.classList.remove('hidden');
             if (session.callback_submitted && els.callbackBtn) {
                 els.callbackBtn.disabled = true;
@@ -3304,17 +3399,113 @@ async function pollCliproxyAuthSession() {
     }
 }
 
-export async function startCliproxyAuth(_backendId, provider, displayName) {
+let currentCliproxyBackendId = null;
+let currentCliproxyProvider = null;
+let currentCliproxyDisplayName = null;
+
+export async function deleteCliproxyAccount(backendId, provider, accountName, tabId = null) {
+    if (!accountName || !provider) return;
+    const label = shortAccountLabel(accountName);
+    if (!await showConfirm(`Tem certeza que deseja remover a conta "${label}" da plataforma?`, { confirmLabel: 'Remover' })) return;
+    try {
+        const res = await apiFetch(`/cliproxy/auth/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountName)}`, {
+            method: 'DELETE',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || 'Não foi possível remover a conta.');
+        showToast(`Conta "${label}" removida com sucesso.`, 'success');
+        await updateModels();
+        if (window.updateStatus) await window.updateStatus();
+        if (tabId) {
+            await loadPlatformTabDetails(tabId, backendId);
+        }
+        const modal = document.getElementById('cliproxy-auth-modal');
+        if (modal && !modal.classList.contains('hidden')) {
+            await refreshCliproxyModalAccounts();
+        }
+    } catch (e) {
+        showToast(e.message || 'Falha ao remover a conta.', 'error');
+    }
+}
+
+export async function refreshCliproxyModalAccounts() {
     const els = cliproxyAuthElements();
+    const provider = currentCliproxyProvider;
     if (!els.modal || !provider) return;
 
-    closeCliproxyAuthModal();
-    resetCliproxyAuthModal();
-    els.title.textContent = `Autenticar ${displayName || provider}`;
-    els.subtitle.textContent = 'Abra o link, faca login e cole a URL de callback que o navegador mostrar em localhost.';
-    els.modal.classList.remove('hidden');
-    els.modal.classList.add('flex');
+    const accountsContainer = document.getElementById('cliproxy-auth-accounts-container');
+    const accountsList = document.getElementById('cliproxy-auth-accounts-list');
+    const startBtnContainer = document.getElementById('cliproxy-auth-start-btn-container');
+    const flowContainer = document.getElementById('cliproxy-auth-flow-container');
 
+    try {
+        const res = await apiFetch('/cliproxy/auth');
+        if (!res.ok) throw new Error('Falha ao obter status de autenticação.');
+        const data = await res.json();
+        const provStatus = (data.providers || {})[provider] || {};
+        const accounts = provStatus.accounts || [];
+
+        if (accounts.length > 0) {
+            if (accountsContainer && accountsList) {
+                accountsContainer.classList.remove('hidden');
+                accountsList.innerHTML = accounts.map((acc, index) => {
+                    const shortLabel = shortAccountLabel(acc);
+                    return `
+                        <div class="flex items-center justify-between p-2.5 rounded-xl border border-slate-700 bg-slate-800/50 hover:border-amber-500/30 transition-colors">
+                            <div class="flex items-center gap-2.5 min-w-0 flex-1 pr-3">
+                                <span class="w-5 shrink-0 text-center text-xs font-mono text-slate-500">${index + 1}</span>
+                                <i class="fas fa-user-circle text-slate-400 shrink-0 text-base"></i>
+                                <span class="text-xs font-medium text-white truncate" title="${escapeHtml(acc)}">${escapeHtml(shortLabel)}</span>
+                            </div>
+                            <button type="button" data-account="${escapeHtml(acc)}" class="cliproxy-modal-account-delete w-7 h-7 shrink-0 rounded-lg bg-red-600/10 text-red-400 hover:bg-red-600/20 flex items-center justify-center transition-colors" title="Remover conta" aria-label="Remover conta">
+                                <i class="fas fa-trash-alt text-xs"></i>
+                            </button>
+                        </div>
+                    `;
+                }).join('');
+
+                accountsList.querySelectorAll('.cliproxy-modal-account-delete').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const accName = btn.dataset.account;
+                        await deleteCliproxyAccount(currentCliproxyBackendId, currentCliproxyProvider, accName);
+                    });
+                });
+            }
+            if (forceStart) {
+                if (startBtnContainer) startBtnContainer.classList.add('hidden');
+                if (flowContainer) flowContainer.classList.remove('hidden');
+                await triggerCliproxyLoginSession(provider);
+            } else {
+                if (startBtnContainer) startBtnContainer.classList.remove('hidden');
+                if (flowContainer && !cliproxyAuthSessionId) {
+                    flowContainer.classList.add('hidden');
+                }
+            }
+        } else {
+            if (accountsContainer) accountsContainer.classList.add('hidden');
+            if (startBtnContainer) startBtnContainer.classList.add('hidden');
+            if (flowContainer) flowContainer.classList.remove('hidden');
+            await triggerCliproxyLoginSession(provider);
+        }
+    } catch (e) {
+        console.error('Erro ao listar contas do cliproxy no modal:', e);
+        if (flowContainer) flowContainer.classList.remove('hidden');
+        await triggerCliproxyLoginSession(provider);
+    }
+}
+
+window.startNewCliproxyLogin = async function() {
+    const startBtnContainer = document.getElementById('cliproxy-auth-start-btn-container');
+    const flowContainer = document.getElementById('cliproxy-auth-flow-container');
+    if (startBtnContainer) startBtnContainer.classList.add('hidden');
+    if (flowContainer) flowContainer.classList.remove('hidden');
+    resetCliproxyAuthModal();
+    await triggerCliproxyLoginSession(currentCliproxyProvider);
+};
+
+async function triggerCliproxyLoginSession(provider) {
+    const els = cliproxyAuthElements();
+    els.status.innerHTML = '<i class="fas fa-circle-notch fa-spin text-amber-400 text-xs"></i> <span>Preparando autenticação...</span>';
     try {
         const res = await apiFetch(`/cliproxy/auth/${encodeURIComponent(provider)}/start`, {
             method: 'POST',
@@ -3323,7 +3514,7 @@ export async function startCliproxyAuth(_backendId, provider, displayName) {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-            throw new Error(data.detail || 'Nao foi possivel iniciar a autenticacao.');
+            throw new Error(data.detail || 'Não foi possível iniciar a autenticação.');
         }
         cliproxyAuthSessionId = data.session?.id || null;
         renderCliproxyAuthSession(data.session);
@@ -3332,8 +3523,121 @@ export async function startCliproxyAuth(_backendId, provider, displayName) {
             pollCliproxyAuthSession();
         }
     } catch (e) {
-        els.status.textContent = e.message || 'Erro ao iniciar autenticacao.';
-        showToast(els.status.textContent, 'error');
+        els.status.innerHTML = `<i class="fas fa-exclamation-triangle text-red-400 text-xs"></i> <span>${escapeHtml(e.message || 'Erro ao iniciar autenticação.')}</span>`;
+        showToast(e.message || 'Erro ao iniciar autenticação.', 'error');
+    }
+}
+
+export async function startCliproxyAuth(backendId, provider, displayName, forceStart = false) {
+    if (cliproxyAuthPollTimer) {
+        clearInterval(cliproxyAuthPollTimer);
+        cliproxyAuthPollTimer = null;
+    }
+    cliproxyAuthSessionId = null;
+    currentCliproxyBackendId = backendId;
+    currentCliproxyProvider = provider;
+    currentCliproxyDisplayName = displayName;
+
+    const els = cliproxyAuthElements();
+    if (!els.modal || !provider) return;
+
+    resetCliproxyAuthModal();
+    toggleCliproxyManualImport(false);
+
+    els.title.textContent = `Autenticar ${displayName || provider}`;
+    els.subtitle.textContent = 'Autenticação 100% interna no AutoManager';
+    els.modal.classList.remove('hidden');
+    els.modal.classList.add('flex');
+
+    await refreshCliproxyModalAccounts(forceStart);
+}
+
+export function openCliproxyAuthWindow() {
+    if (!currentCliproxyAuthUrl) {
+        showToast('Aguardando URL de autenticação...', 'warning');
+        return;
+    }
+    const width = 640;
+    const height = 760;
+    const left = Math.max(0, Math.round((window.screen.width - width) / 2));
+    const top = Math.max(0, Math.round((window.screen.height - height) / 2));
+    const popup = window.open(
+        currentCliproxyAuthUrl,
+        'cliproxy_auth_popup',
+        `width=${width},height=${height},top=${top},left=${left},menubar=no,toolbar=no,location=yes,status=no,resizable=yes,scrollbars=yes`
+    );
+    if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        window.open(currentCliproxyAuthUrl, '_blank');
+    }
+}
+
+export function copyCliproxyDeviceCode() {
+    const codeEl = document.getElementById('cliproxy-auth-device-code');
+    const text = codeEl?.textContent?.trim() || '';
+    if (text) {
+        navigator.clipboard?.writeText(text);
+        showToast('Código copiado: ' + text, 'success');
+    }
+}
+
+export function copyCliproxyAuthUrl() {
+    if (currentCliproxyAuthUrl) {
+        navigator.clipboard?.writeText(currentCliproxyAuthUrl);
+        showToast('Link copiado para a área de transferência', 'success');
+    }
+}
+
+export function toggleCliproxyManualImport(showImport = null) {
+    const importContainer = document.getElementById('cliproxy-auth-import-container');
+    const flowContainer = document.getElementById('cliproxy-auth-flow-container');
+    const tabInteractiveBtn = document.getElementById('cliproxy-tab-interactive-btn');
+    const tabImportBtn = document.getElementById('cliproxy-tab-import-btn');
+    if (!importContainer || !flowContainer) return;
+
+    const shouldShow = showImport !== null ? showImport : importContainer.classList.contains('hidden');
+    if (shouldShow) {
+        importContainer.classList.remove('hidden');
+        flowContainer.classList.add('hidden');
+        tabImportBtn?.classList?.add('bg-amber-500/20', 'text-amber-300', 'border', 'border-amber-500/30');
+        tabImportBtn?.classList?.remove('text-slate-400');
+        tabInteractiveBtn?.classList?.remove('bg-amber-500/20', 'text-amber-300', 'border', 'border-amber-500/30');
+        tabInteractiveBtn?.classList?.add('text-slate-400');
+    } else {
+        importContainer.classList.add('hidden');
+        flowContainer.classList.remove('hidden');
+        tabInteractiveBtn?.classList?.add('bg-amber-500/20', 'text-amber-300', 'border', 'border-amber-500/30');
+        tabInteractiveBtn?.classList?.remove('text-slate-400');
+        tabImportBtn?.classList?.remove('bg-amber-500/20', 'text-amber-300', 'border', 'border-amber-500/30');
+        tabImportBtn?.classList?.add('text-slate-400');
+    }
+}
+
+export async function submitCliproxyManualImport() {
+    const jsonInput = document.getElementById('cliproxy-auth-import-json');
+    const text = jsonInput?.value?.trim();
+    if (!text) {
+        showToast('Cole o conteúdo JSON da credencial.', 'error');
+        return;
+    }
+    const provider = currentCliproxyProvider;
+    if (!provider) {
+        showToast('Provedor não identificado.', 'error');
+        return;
+    }
+    try {
+        const res = await apiFetch(`/cliproxy/auth/${encodeURIComponent(provider)}/import`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ json_data: text }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || 'Falha ao importar credencial.');
+        showToast('Credencial importada com sucesso!', 'success');
+        await updateModels();
+        if (window.updateStatus) await window.updateStatus();
+        closeCliproxyAuthModal();
+    } catch (e) {
+        showToast(e.message || 'Erro ao importar credencial.', 'error');
     }
 }
 
@@ -3822,7 +4126,17 @@ window.deleteGenericOpenAIAccount = async function(id, name, tabId = '') {
         }
 
         await loadGenericOpenAIAccounts();
-        if (tabId) closeTab(tabId);
+        if (tabId) {
+            const currentTab = document.getElementById(tabId);
+            const backendId = currentTab?.dataset?.backendId;
+            if (backendId === `platform:generic-openai:${id}`) {
+                closeTab(tabId);
+            } else if (backendId) {
+                await loadPlatformTabDetails(tabId, backendId);
+            } else {
+                closeTab(tabId);
+            }
+        }
         await updateModels();
         await window.updateStatus?.();
         showToast('Conta excluída com sucesso.', 'success');

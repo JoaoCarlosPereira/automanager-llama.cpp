@@ -1,5 +1,5 @@
-import { state } from './state.js?v=4.2.54';
-import { apiFetch } from './auth.js?v=4.2.54';
+import { state } from './state.js?v=4.2.59';
+import { apiFetch } from './auth.js?v=4.2.59';
 
 const CPU_INDEX = -1;
 

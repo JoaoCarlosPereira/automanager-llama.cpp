@@ -64,6 +64,10 @@ from context_optimizer import (
 from token_counter import HybridTokenCounter, RequestTokenBudget
 from request_normalizer import (
     normalize_custom_tools_for_local,
+    normalize_opencode_go_payload,
+    custom_tool_names,
+    restore_custom_tool_response,
+    restore_custom_tool_stream,
     normalize_tool_call_arguments,
 )
 from log_manager import LogManager, logger
@@ -71,7 +75,7 @@ from llama_server_bin import get_llama_server_bin, list_llama_server_bins
 from process_manager import ProcessManager, OOMWatchdog, SERVER_PORT
 from model_manager import ModelScanner, DownloadManager, _is_projector_filename
 from schemas import DuplicateModelCardRequest
-from cliproxy_auth import CLIProxyAuthManager
+from cliproxy_auth import CLIProxyAuthManager, _PROVIDER_PREFIXES, auth_dir_for
 from platform_quota import PlatformQuotaService
 from platform_manager import (
     CLIProxySidecarError,
@@ -129,6 +133,7 @@ from schemas import (
     CLIProxyAuthStartRequest,
     CLIProxyAuthCallbackRequest,
     CLIProxyAccountOrderRequest,
+    CLIProxyAuthImportRequest,
     ModelAliasRequest,
     GenericOpenAIAddAccountRequest,
     GenericOpenAIUpdateAccountRequest,
@@ -146,7 +151,7 @@ from paths import CONFIG_PATH, INSTALL_ROOT, get_paths, update_models_dir, reloa
 from utils import mask_api_key
 
 # Version tracking
-_DASHBOARD_JS_V = "4.2.54"  # Deduplica e limita quota polling / agy subprocess
+_DASHBOARD_JS_V = "4.2.59"  # Unifica modulos JS e corrige exibicao de cotas semanal/sessao por conta
 
 MANAGER_PORT = 8000
 GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 5
@@ -240,6 +245,24 @@ def _proxy_failure_cooldown(
     )
     if response is None:
         return float(base)
+    if status_code == 429:
+        try:
+            txt = getattr(response, "text", "")
+            message = txt[:16_384] if isinstance(txt, str) else ""
+        except Exception:
+            message = ""
+        reset_match = re.search(
+            r"resets?\s+in\s+(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?",
+            message,
+            re.IGNORECASE,
+        )
+        if reset_match:
+            days, hours, minutes, seconds = (
+                int(value or 0) for value in reset_match.groups()
+            )
+            provider_reset = days * 86400 + hours * 3600 + minutes * 60 + seconds
+            if provider_reset > 0:
+                return min(max(float(base), float(provider_reset)), 14 * 86400.0)
     try:
         raw = str(response.headers.get("retry-after", "")).strip()
     except Exception:
@@ -307,13 +330,34 @@ def _platform_rate_limit_retry_after(response: Optional[httpx.Response]) -> floa
 
 
 def _is_retryable_upstream_status(status_code: int) -> bool:
-    """Todo erro HTTP do provedor autoriza retry e failover.
+    """HTTPs transitórios que podem melhorar com retry imediato."""
+    status = int(status_code)
+    return status in (408, 425, 429) or status >= 500
 
-    O proxy recebe aliases que podem apontar para backends heterogêneos. Um
-    erro definitivo para um deles (inclusive 400/401/403/404/500) não deve
-    prender a sessão naquele backend enquanto outro ainda pode responder.
-    """
-    return 400 <= int(status_code) <= 599
+
+def _is_context_overflow_response(response: httpx.Response) -> bool:
+    """Recognize explicit provider context errors for post-rejection fallback."""
+    if response.status_code not in (400, 413, 422):
+        return False
+    if response.status_code == 413:
+        return True
+    try:
+        body = response.content[:16_384].decode("utf-8", errors="replace").lower()
+    except Exception:
+        return False
+    markers = (
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "context limit",
+        "context size",
+        "prompt is too long",
+        "too many tokens",
+        "input token count",
+        "exceeds the model's maximum",
+        "exceeds the model maximum",
+    )
+    return any(marker in body for marker in markers)
 
 
 def _local_context_limit(instance: Dict[str, Any]) -> Optional[int]:
@@ -561,6 +605,15 @@ _PLATFORM_MODEL_CONTEXT_OVERRIDES: Dict[Tuple[str, str], int] = {
     ("codex", "gpt-5.6-luna"): 1_050_000,
 }
 
+# Keep provider limit descriptions in the API payload so the web UI and API
+# clients consume the same source of truth.
+_PLATFORM_LIMITS_INFO: Dict[str, str] = {
+    "codex": "Modelos via assinatura OpenAI/Codex. Cotas: janela de sessao (~5h) e semanal (7d) via ChatGPT/Codex.",
+    "claude": "Modelos via assinatura Claude. Cotas: janela de sessao (5h) e semanal (7d) da conta Claude.ai.",
+    "antigravity": "Modelos via Google Antigravity. Cotas: limite semanal e janela de 5h por grupo de modelos.",
+    "cursor": "Modelos via CLI agent do Cursor, em modo somente leitura. Limites de taxa e uso seguem a conta autenticada.",
+}
+
 # Ollama Cloud's /v1/models response currently exposes the model ID but not
 # the model limits. Keep conservative, provider-published defaults for models
 # whose metadata is incomplete so the context optimizer can enforce the real
@@ -802,6 +855,7 @@ cliproxy_sidecar = CLIProxySidecarManager(platform_manager, log_manager=log_mana
 cliproxy_auth_manager = CLIProxyAuthManager(platform_manager)
 platform_quota_service = PlatformQuotaService(
     port_provider=lambda: cliproxy_sidecar.port,
+    generic_accounts_provider=generic_openai_manager.get_accounts,
 )
 download_mgr = DownloadManager()
 proxy_router = ProxyRouter(
@@ -1079,6 +1133,23 @@ async def _ensure_ollama_cloud_model_registry(
 
 
 
+async def _ensure_generic_openai_model_registry(
+    instances: Optional[List[Dict[str, Any]]] = None,
+    force: bool = False,
+) -> None:
+    """Registra modelos da plataforma genérica no registry antes de rotear."""
+    if not generic_openai_manager.get_accounts():
+        return
+    if not generic_openai_catalog.all_models or force:
+        await generic_openai_manager.refresh_catalog()
+    for model in generic_openai_catalog.all_models:
+        model_id = str(model.id or "").strip()
+        if not model_id:
+            continue
+        register_platform_bare_model(model_id, provider="generic-openai")
+        register_platform_model_listings(model_id, provider="generic-openai")
+
+
 async def _generic_openai_models_for_listing(instances: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     runtime_states = getattr(platform_manager, "runtime_states", None)
     if callable(runtime_states):
@@ -1243,6 +1314,119 @@ async def _ollama_cloud_models_for_listing(
     return models
 
 
+_QUOTA_REMAINING_FIELDS = (
+    "session_remaining_pct",
+    "weekly_remaining_pct",
+    "monthly_remaining_pct",
+)
+_QUOTA_RESET_FIELDS = {
+    "session_remaining_pct": "session_reset_at",
+    "weekly_remaining_pct": "weekly_reset_at",
+    "monthly_remaining_pct": "monthly_reset_at",
+}
+
+
+def _quota_account_remaining_value(
+    account: Dict[str, Any], field: str
+) -> Optional[float]:
+    raw = account.get(field)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value == value and abs(value) != float("inf") else None
+
+
+def _quota_account_remaining_values(account: Dict[str, Any]) -> List[float]:
+    return [
+        value
+        for field in _QUOTA_REMAINING_FIELDS
+        if (value := _quota_account_remaining_value(account, field)) is not None
+    ]
+
+
+def _quota_reset_seconds(reset_at: Any) -> Optional[int]:
+    if reset_at is None:
+        return None
+    try:
+        value = str(reset_at).strip()
+        if not value:
+            return None
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        remaining = (parsed - datetime.now(timezone.utc)).total_seconds()
+        return max(0, int(remaining))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _attach_quota_reset_seconds(quota: Dict[str, Any]) -> Dict[str, Any]:
+    reset_fields = {
+        "session": "session_reset_at",
+        "weekly": "weekly_reset_at",
+        "monthly": "monthly_reset_at",
+    }
+    quota["reset_in_seconds"] = {
+        period: _quota_reset_seconds(quota.get(field))
+        for period, field in reset_fields.items()
+    }
+    account_details = quota.get("account_details")
+    if isinstance(account_details, list):
+        for account in account_details:
+            if not isinstance(account, dict):
+                continue
+            account["reset_in_seconds"] = {
+                period: _quota_reset_seconds(account.get(field))
+                for period, field in reset_fields.items()
+            }
+    return quota
+
+
+def _quota_for_api(quota: Dict[str, Any]) -> Dict[str, Any]:
+    """Expose the first account with quota in routing priority order."""
+    result = dict(quota)
+    account_details = quota.get("account_details")
+    rows = [
+        dict(row)
+        for row in (account_details if isinstance(account_details, list) else [])
+        if isinstance(row, dict)
+    ]
+    if len(rows) < 2:
+        result["account_details"] = rows
+        return _attach_quota_reset_seconds(result)
+
+    # Preserve routing priority and keep all windows from the same account.
+    # A known exhausted window makes an account unusable; unknown windows
+    # do not imply exhaustion. Stable sorting preserves the original tie order.
+    rows.sort(key=lambda row: -int(row.get("priority") or 0))
+    result["account_details"] = rows
+    result["accounts"] = len(rows)
+    focused = next(
+        (row for row in rows
+         if (values := _quota_account_remaining_values(row))
+         and all(value > 0 for value in values)),
+        None,
+    )
+    if focused is None:
+        focused = next((row for row in rows if _quota_account_remaining_values(row)), rows[0])
+    result["focused_auth_index"] = focused.get("auth_index")
+    for field, reset_field in _QUOTA_RESET_FIELDS.items():
+        result[field] = focused.get(field)
+        result[reset_field] = focused.get(reset_field) if result[field] is not None else None
+    result["available"] = any(
+        focused.get(field) is not None
+        for field in (
+            "session_remaining_pct",
+            "weekly_remaining_pct",
+            "monthly_remaining_pct",
+        )
+    )
+    return _attach_quota_reset_seconds(result)
+
+
 def _model_catalog_response() -> Dict[str, Any]:
     result = dict(model_scanner.scan() or {})
     config = config_manager.get_config()
@@ -1282,11 +1466,18 @@ def _model_catalog_response() -> Dict[str, Any]:
         expanded.append(clone)
     result["models"] = expanded
     auth_status = cliproxy_auth_manager.list_status()
-    quota_by_provider = platform_quota_service.cached_snapshot()
+    quota_by_provider = {
+        provider: _quota_for_api(quota)
+        for provider, quota in platform_quota_service.cached_snapshot().items()
+    }
     platforms = []
     for item in platform_manager.catalog():
         entry = dict(item)
         provider = entry.get("provider")
+        entry["limits_info"] = _PLATFORM_LIMITS_INFO.get(
+            str(provider or "").lower(),
+            "Limites definidos pela conta autenticada no provedor cloud.",
+        )
         if provider == "ollama-cloud":
             entry["cliproxy_auth"] = _ollama_cloud_auth_status()
         elif provider == "generic-openai":
@@ -1299,7 +1490,7 @@ def _model_catalog_response() -> Dict[str, Any]:
         else:
             entry["cliproxy_auth"] = auth_status.get(provider or "", {})
         if provider:
-            entry["quota"] = quota_by_provider.get(provider) or {
+            entry["quota"] = quota_by_provider.get(entry.get("backend_id")) or quota_by_provider.get(provider) or {
                 "provider": provider,
                 "available": False,
             }
@@ -1570,6 +1761,10 @@ def _platform_detail_payload(backend_id: str) -> Dict[str, Any]:
     return {
         **item,
         **runtime,
+        "limits_info": _PLATFORM_LIMITS_INFO.get(
+            str(provider or "").lower(),
+            "Limites definidos pela conta autenticada no provedor cloud.",
+        ),
         "cliproxy_auth": auth_status,
         "platform_config": p_cfg,
         "sidecar": sidecar,
@@ -1594,7 +1789,87 @@ async def get_platforms_quota(
     except Exception as exc:
         logger.debug("platform quota endpoint failed: %s", exc)
         quotas = platform_quota_service.cached_snapshot()
-    return {"quotas": quotas, "updated_at": time.time()}
+    return {
+        "quotas": {
+            provider: _quota_for_api(quota)
+            for provider, quota in quotas.items()
+        },
+        "updated_at": time.time(),
+    }
+
+
+@app.get("/platforms/limits")
+async def get_platforms_limits(
+    refresh: bool = False,
+    authenticated: bool = Depends(require_auth),
+):
+    """Return limits only for active platforms, with live quotas.
+
+    ``refresh=true`` bypasses the quota cache when the provider supports a live
+    usage query. Model availability and model token limits reflect the current
+    platform state/catalog at request time.
+    """
+    if not authenticated:
+        raise HTTPException(status_code=401)
+
+    active_backend_ids = {
+        str(instance.get("backend_id") or "")
+        for instance in platform_manager.active_instances()
+        if instance.get("backend_id")
+    }
+    active_platforms = [
+        item for item in platform_manager.catalog()
+        if str(item.get("backend_id") or "") in active_backend_ids
+    ]
+    if not active_platforms:
+        return {"platforms": [], "updated_at": time.time()}
+
+    try:
+        quotas = await asyncio.to_thread(
+            platform_quota_service.snapshot, force=refresh
+        )
+    except Exception as exc:
+        logger.debug("platform limits quota refresh failed: %s", exc)
+        quotas = platform_quota_service.cached_snapshot()
+
+    rows = []
+    for item in active_platforms:
+        backend_id = str(item.get("backend_id") or "")
+        provider = str(item.get("provider") or "").lower()
+        try:
+            detail = await get_platform_detail(backend_id, authenticated=True)
+            models = detail.get("available_models") or []
+        except Exception as exc:
+            logger.debug("platform limits model listing failed for %s: %s", backend_id, exc)
+            detail = item
+            models = []
+
+        platform_config = detail.get("platform_config") or {}
+        quota = quotas.get(backend_id) or quotas.get(provider) or {
+            "provider": provider,
+            "available": False,
+        }
+        quota = _quota_for_api(quota)
+        rows.append({
+            "backend_id": backend_id,
+            "provider": provider,
+            "name": detail.get("name") or item.get("name"),
+            "display_name": detail.get("display_name") or item.get("display_name") or item.get("name"),
+            "status": detail.get("status") or item.get("status"),
+            "limits_info": detail.get("limits_info") or _PLATFORM_LIMITS_INFO.get(
+                provider, "Limites definidos pela conta autenticada no provedor cloud."
+            ),
+            "max_parallel_requests": int(
+                platform_config.get("max_parallel_requests")
+                or detail.get("max_parallel_requests")
+                or item.get("max_parallel_requests")
+                or 1
+            ),
+            "quota": quota,
+            "models": models,
+        })
+
+    return {"platforms": rows, "updated_at": time.time()}
 
 
 @app.get("/platforms/{backend_id}")
@@ -1606,7 +1881,9 @@ async def get_platform_detail(
     payload = _platform_detail_payload(backend_id)
     provider = payload.get("provider") or ""
     if provider:
-        payload["quota"] = platform_quota_service.for_provider(provider)
+        payload["quota"] = _quota_for_api(
+            platform_quota_service.for_provider(provider)
+        )
     sidecar_port = payload.get("sidecar", {}).get("port")
     if provider == "ollama-cloud" and payload.get("cliproxy_auth", {}).get("authenticated"):
         cloud_models: List[Dict[str, Any]] = []
@@ -2048,6 +2325,185 @@ async def set_cliproxy_account_priority(
     return {"provider": status}
 
 
+@app.delete("/cliproxy/auth/{provider}/accounts/{account_name:path}")
+async def delete_cliproxy_account(
+    provider: str,
+    account_name: str,
+    authenticated: bool = Depends(require_auth),
+):
+    if not authenticated:
+        raise HTTPException(status_code=401)
+    try:
+        status = await asyncio.to_thread(
+            cliproxy_auth_manager.remove_account, provider, account_name
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        platform_quota_service.invalidate()
+    except Exception as exc:
+        logger.debug("Falha ao invalidar cache de cotas: %s", exc)
+
+    active = platform_manager.active_instances()
+    if active:
+        def _restart() -> None:
+            cliproxy_sidecar.stop()
+            try:
+                cliproxy_sidecar.ensure_running()
+            except CLIProxySidecarError:
+                pass
+        await asyncio.to_thread(_restart)
+
+    clear_platform_listing_registry()
+    _invalidate_models_cache()
+    return {"provider": status, "message": "Conta removida com sucesso"}
+
+
+@app.get("/cliproxy/auth/proxy-view")
+async def cliproxy_auth_proxy_view(
+    session_id: Optional[str] = None,
+    url: Optional[str] = None,
+    authenticated: bool = Depends(require_auth),
+):
+    """Renderiza a página de autenticação internamente sem abrir abas ou navegadores externos."""
+    if not authenticated:
+        raise HTTPException(status_code=401)
+    target_url = url
+    if not target_url and session_id:
+        sess = cliproxy_auth_manager.get_session(session_id)
+        if sess and sess.get("auth_url"):
+            target_url = sess["auth_url"]
+    if not target_url:
+        raise HTTPException(status_code=400, detail="URL de autenticação não encontrada")
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
+            resp = await client.get(target_url, headers=headers)
+        content_type = resp.headers.get("content-type", "text/html")
+        if "text/html" in content_type:
+            text = resp.text
+            base_tag = f'<base href="{html.escape(str(resp.url), quote=True)}">'
+            if "<head>" in text.lower():
+                pattern = re.compile(r"<head[^>]*>", re.IGNORECASE)
+                text = pattern.sub(lambda m: f"{m.group(0)}\n{base_tag}", text, count=1)
+            else:
+                text = f"{base_tag}\n{text}"
+            response = HTMLResponse(content=text, status_code=resp.status_code)
+        else:
+            response = Response(content=resp.content, status_code=resp.status_code, media_type=content_type)
+        response.headers["X-Frame-Options"] = "ALLOWALL"
+        if "Content-Security-Policy" in response.headers:
+            del response.headers["Content-Security-Policy"]
+        return response
+    except Exception as exc:
+        return HTMLResponse(
+            f"""<!DOCTYPE html><html><body style="background:#0f172a;color:#94a3b8;font-family:sans-serif;padding:1.5rem;text-align:center;">
+            <p style="margin-bottom:1rem;color:#f59e0b;font-weight:bold;">Este provedor requer autorização direta no navegador.</p>
+            <a href="{html.escape(target_url)}" target="_blank" style="display:inline-block;padding:0.6rem 1.2rem;background:#f59e0b;color:#000;text-decoration:none;font-weight:bold;border-radius:0.5rem;">Abrir Janela de Autorização</a>
+            </body></html>""",
+            status_code=200,
+        )
+
+
+@app.get("/auth/callback")
+@app.get("/oauth/callback")
+@app.get("/oauth-callback")
+async def handle_oauth_callback(request: Request):
+    """Recepção interna de OAuth callback no AutoManager."""
+    full_url = str(request.url)
+    active = cliproxy_auth_manager.find_active_session()
+    if active:
+        try:
+            await asyncio.to_thread(
+                cliproxy_auth_manager.submit_callback, active["id"], full_url
+            )
+        except Exception as exc:
+            logger.debug("Falha ao submeter callback para sessão ativa: %s", exc)
+
+    auth_url = (active.get("parsed", {}).get("auth_url") if active else "") or ""
+    CLIProxyAuthManager._forward_http_callback(full_url, auth_url)
+
+    return HTMLResponse(
+        """<!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"><title>Autenticado</title></head>
+        <body style="background:#0f172a;color:#10b981;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+        <div style="text-align:center;">
+          <h2 style="margin-bottom:0.5rem;font-size:1.5rem;">Autenticação concluída!</h2>
+          <p style="color:#94a3b8;font-size:0.9rem;">Sua conta foi vinculada com sucesso no AutoManager.</p>
+        </div>
+        <script>
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'cliproxy_auth_complete' }, '*');
+          }
+        </script>
+        </body>
+        </html>"""
+    )
+
+
+@app.post("/cliproxy/auth/{provider}/import")
+async def import_cliproxy_auth(
+    provider: str,
+    req: CLIProxyAuthImportRequest,
+    authenticated: bool = Depends(require_auth),
+):
+    """Importação direta de credencial JSON ou token para autenticação 100% interna."""
+    if not authenticated:
+        raise HTTPException(status_code=401)
+    provider = provider.strip().lower()
+    if provider not in _PROVIDER_PREFIXES:
+        raise HTTPException(status_code=400, detail=f"Provedor não suportado: {provider}")
+    try:
+        data = json.loads(req.json_data.strip())
+        if not isinstance(data, dict):
+            raise ValueError("O conteúdo deve ser um objeto JSON válido.")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"JSON inválido: {exc}")
+
+    prefix = _PROVIDER_PREFIXES[provider][0]
+    email = data.get("email") or data.get("account_uuid") or req.account_name or uuid.uuid4().hex[:8]
+    clean_email = re.sub(r"[^a-zA-Z0-9_.@-]", "_", str(email))
+    filename = f"{prefix}{clean_email}.json" if not clean_email.startswith(prefix) else f"{clean_email}.json"
+    if not filename.endswith(".json"):
+        filename += ".json"
+
+    dest_dir = auth_dir_for()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / filename
+    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    try:
+        platform_quota_service.invalidate()
+    except Exception:
+        pass
+
+    active = platform_manager.active_instances()
+    if active:
+        def _restart() -> None:
+            cliproxy_sidecar.stop()
+            try:
+                cliproxy_sidecar.ensure_running()
+            except CLIProxySidecarError:
+                pass
+        await asyncio.to_thread(_restart)
+
+    clear_platform_listing_registry()
+    _invalidate_models_cache()
+    return {"message": "Credencial importada com sucesso", "account": filename}
+
+
 @app.post("/cliproxy/restart")
 async def restart_cliproxy_sidecar(authenticated: bool = Depends(require_auth)):
     if not authenticated:
@@ -2067,6 +2523,7 @@ async def restart_cliproxy_sidecar(authenticated: bool = Depends(require_auth)):
         status = await asyncio.to_thread(_restart)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    clear_platform_listing_registry()
     _invalidate_models_cache()
     return {"sidecar": status, "active_platforms": len(active)}
 
@@ -2497,7 +2954,7 @@ async def _aggregate_models_response(
 
     async def fetch_models(inst: Dict[str, Any]) -> List[Dict[str, Any]]:
         port = inst.get("port")
-        if not port:
+        if not port or port <= 0 or inst.get("provider") in ("generic-openai", "ollama-cloud"):
             return []
         url = f"http://127.0.0.1:{port}/v1/models"
         try:
@@ -2668,11 +3125,13 @@ async def _ensure_platform_listing_registry(
         return
     await _fetch_platform_model_catalog()
     hdrs = headers or {}
+    await _ensure_generic_openai_model_registry(instances, force=force)
+    await _ensure_ollama_cloud_model_registry(instances, force=force)
     for inst in instances:
         if inst.get("backend_type") != "platform":
             continue
         port = inst.get("port")
-        if not port:
+        if not port or port <= 0 or inst.get("provider") in ("generic-openai", "ollama-cloud"):
             continue
         provider = str(inst.get("provider") or "")
         try:
@@ -2811,13 +3270,35 @@ def _prepare_request_model(
     return {**data, "model": resolved}, original
 
 
+def _is_real_model(name: str, instances: Optional[List[Dict[str, Any]]] = None) -> bool:
+    if not name:
+        return False
+    inst_list = instances or []
+    if name in _local_model_ids(inst_list):
+        return True
+    if any(_instance_matches_model(inst, name, inst_list) for inst in inst_list):
+        return True
+    if platform_provider_for_listing(name) or lookup_platform_bare_id(name):
+        return True
+    catalog_map = _provider_catalog_ids() or {}
+    for p_ids in catalog_map.values():
+        if name in p_ids:
+            return True
+    return False
+
+
 def _reject_removed_model_alias(
     model_name: Optional[str],
     instances: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     if not model_name:
         return
+    inst_list = instances or []
+    if _is_real_model(str(model_name), inst_list):
+        return
     for key in _alias_resolution_keys(str(model_name), instances):
+        if _is_real_model(key, inst_list):
+            continue
         if config_manager.is_removed_model_alias(key):
             raise HTTPException(
                 status_code=404,
@@ -2850,6 +3331,11 @@ def _normalize_payload_for_backend(
     """Apply only the compatibility transforms required by the destination."""
     if target_instance.get("backend_type") != "platform":
         return normalize_custom_tools_for_local(payload)
+    if str(target_instance.get("provider") or "").lower() == "generic-openai":
+        account_id = str(target_instance.get("account_id") or str(target_instance.get("backend_id") or "").rsplit(":", 1)[-1])
+        account = next((a for a in generic_openai_manager.get_accounts() if a.id == account_id), None)
+        if account is not None and account.is_opencode_go:
+            return normalize_opencode_go_payload(payload)
     if str(target_instance.get("provider") or "").strip().lower() == "ollama-cloud":
         return _normalize_ollama_cloud_payload(payload), 0
     return payload, 0
@@ -2916,14 +3402,27 @@ def _instance_matches_model(
     bare = resolve_platform_listing_model(requested_model, local_ids)
     if bare in local_ids:
         return False
+    owned_provider = platform_provider_for_listing(requested_model) or platform_provider_for_listing(bare)
+    if owned_provider:
+        return owned_provider == provider
+    if provider == "generic-openai":
+        return bool(
+            generic_openai_catalog.get_model_accounts(bare)
+            or generic_openai_catalog.get_model_accounts(requested_model)
+        )
+    if provider == "ollama-cloud":
+        return (
+            bare in _ollama_cloud_model_catalog
+            or requested_model in _ollama_cloud_model_catalog
+        )
     listing = platform_model_listing_id(bare, provider)
-    if requested_model in {bare, listing}:
+    if requested_model == listing:
         return True
-    if lookup_platform_bare_id(requested_model):
-        owned_provider = platform_provider_for_listing(requested_model)
-        return owned_provider == provider if owned_provider else False
-    listing_provider = platform_provider_for_listing(requested_model)
-    return listing_provider == provider if listing_provider else False
+    catalog_map = _provider_catalog_ids() or {}
+    catalog_ids = catalog_map.get(provider, set())
+    if catalog_ids and (bare in catalog_ids or requested_model in catalog_ids):
+        return True
+    return False
 
 
 def _find_primary_instance(
@@ -3018,17 +3517,22 @@ async def _primary_only_models_response(
         )
         return JSONResponse({"object": "list", "data": []})
     entries: List[Dict[str, Any]] = []
-    try:
-        resp = await client.get(
-            f"http://127.0.0.1:{primary['port']}/v1/models", headers=headers
-        )
-        resp.raise_for_status()
-        entries = resp.json().get("data") or []
-    except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
-        logger.warning(
-            "Falha ao listar modelos da instancia principal na porta %s: %s",
-            primary.get("port"), exc,
-        )
+    if (
+        primary.get("port")
+        and primary.get("port") > 0
+        and primary.get("provider") not in ("generic-openai", "ollama-cloud")
+    ):
+        try:
+            resp = await client.get(
+                f"http://127.0.0.1:{primary['port']}/v1/models", headers=headers
+            )
+            resp.raise_for_status()
+            entries = resp.json().get("data") or []
+        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
+            logger.warning(
+                "Falha ao listar modelos da instancia principal na porta %s: %s",
+                primary.get("port"), exc,
+            )
     if not entries:
         entries = [{
             "id": primary.get("model"),
@@ -3079,6 +3583,7 @@ async def _smart_proxy_forward(
     data: Dict[str, Any],
     client_model: Optional[str] = None,
     received_payload: Optional[Dict[str, Any]] = None,
+    alias_target: bool = False,
 ):
     """Encaminha uma requisição ao modelo principal via ProxyRouter (PRD F4-F8)."""
     request_started = time.perf_counter()
@@ -3120,12 +3625,22 @@ async def _smart_proxy_forward(
     # sao apenas informativos; o provedor decide o contexto efetivo.
     await _fetch_platform_model_catalog()
 
-    token_budget = await _count_request_tokens(data, instances, route_headers)
+    # Route first. Token estimates are advisory and must never redirect or
+    # reject a request before its selected provider gets a chance to answer.
+    token_budget = RequestTokenBudget(
+        prompt_tokens=0,
+        output_tokens=0,
+        overhead_tokens=0,
+        media_tokens=0,
+        required_context=0,
+        source="provider_enforced",
+        duration_ms=0.0,
+    )
 
     proxy_settings = config_manager.get_smart_proxy_settings()
-    co_enabled = bool(
-        proxy_settings.get("context_optimizer", {}).get("enabled", True)
-    ) and not _is_anthropic_messages_path(path)
+    # Context optimization and size-based rerouting happen only after an
+    # explicit context overflow response from the selected provider.
+    co_enabled = False
     required_capabilities = derive_required_capabilities(data)
 
     optimized_data = data
@@ -3142,6 +3657,7 @@ async def _smart_proxy_forward(
                 required_context=token_budget.required_context,
                 token_count_source=token_budget.source,
                 required_capabilities=required_capabilities,
+                alias_target=alias_target,
             )
         except ProxyError as exc:
             logger.warning(
@@ -3305,451 +3821,683 @@ async def _smart_proxy_forward(
     local_last_resort_used = False
     prev_backend_key: str = decision.backend_id or f"port:{decision.backend_port}"
     transport_failover = False
-    while True:
-        logger.info(
-            "[proxy] route external_model=%s internal_model=%s backend=%s gpu=%s "
-            "affinity_key=%s sticky_hit=%s reason=%s stream=%s "
-            "prompt_tokens_estimated=%s required_context=%s token_count_source=%s",
-            decision.external_model, decision.internal_model,
-            decision.backend_port, decision.gpu, decision.affinity_key,
-            decision.sticky_hit, decision.reason, is_stream,
-            decision.prompt_tokens_estimated,
-            decision.required_context_tokens,
-            decision.token_count_source,
-        )
-        instances = _hybrid_status().get("instances", [])
-        decision_instance = next(
-            (
-                inst for inst in instances
-                if inst.get("backend_id") == decision.backend_id
-            ),
-            None,
-        )
-        if decision_instance is None:
+    active_slot_backend_id: Optional[str] = decision.backend_id
+    active_slot_affinity_key: Optional[str] = decision.affinity_key
+    try:
+        while True:
+            logger.info(
+                "[proxy] route external_model=%s internal_model=%s backend=%s gpu=%s "
+                "affinity_key=%s sticky_hit=%s reason=%s stream=%s "
+                "prompt_tokens_estimated=%s required_context=%s token_count_source=%s",
+                decision.external_model, decision.internal_model,
+                decision.backend_port, decision.gpu, decision.affinity_key,
+                decision.sticky_hit, decision.reason, is_stream,
+                decision.prompt_tokens_estimated,
+                decision.required_context_tokens,
+                decision.token_count_source,
+            )
+            instances = _hybrid_status().get("instances", [])
             decision_instance = next(
                 (
                     inst for inst in instances
-                    if inst.get("port") == decision.backend_port
-                ),
-                {"backend_type": decision.backend_type},
-            )
-
-        # Capability validation is independent from context optimization.
-        # Locals require an active mmproj; platforms use their explicit
-        # per-integration Vision checkbox (enabled by default).
-        if required_capabilities.vision:
-            capability_instance = decision_instance
-            capability_metadata = None
-            if decision.backend_type == "platform":
-                provider = str(
-                    decision_instance.get("provider") or decision.provider or ""
-                ).strip().lower()
-                config_backend_id = str(decision.backend_id or "")
-                if provider == "ollama-cloud":
-                    config_backend_id = "platform:ollama-cloud"
-                platform_config = config_manager.get_platform_settings(
-                    config_backend_id
-                )
-                capability_instance = {
-                    **decision_instance,
-                    "config": {
-                        **(decision_instance.get("config") or {}),
-                        "vision_enabled": platform_config.get(
-                            "vision_enabled", True
-                        ),
-                    },
-                }
-                capability_metadata = _platform_model_metadata(
-                    provider,
-                    str(decision.internal_model or data.get("model") or ""),
-                )
-            target_capabilities = derive_target_capabilities(
-                capability_instance, capability_metadata
-            )
-            if "vision" not in target_capabilities:
-                rejected_id = decision.backend_id or f"port:{decision.backend_port}"
-                failed_backend_ids.add(rejected_id)
-                logger.warning(
-                    "[proxy] rejecting image route backend=%s model=%s: "
-                    "Vision is not active",
-                    decision.backend_port,
-                    decision.internal_model,
-                )
-                await proxy_router.release(
-                    decision.backend_id, affinity_key=decision.affinity_key
-                )
-                try:
-                    replacement = await proxy_router.reassign(
-                        decision.affinity_key,
-                        exclude_backend_ids=failed_backend_ids,
-                        reason="reassign_vision_required",
-                        required_capabilities=required_capabilities,
-                    )
-                except ProxyError:
-                    replacement = None
-                if replacement is None:
-                    return JSONResponse(
-                        ProxyError(
-                            422,
-                            "A requisicao contem imagem, mas nenhum modelo com "
-                            "Vision ativo esta disponivel",
-                            code="vision_backend_unavailable",
-                        ).payload(),
-                        status_code=422,
-                    )
-                await proxy_router.acquire(replacement.backend_id)
-                decision = replacement
-                continue
-
-        forward_model = await _resolve_forward_model(
-            decision.internal_model,
-            decision_instance,
-            instances,
-            route_headers,
-        )
-        attempted_platform_models.add((str(decision.backend_id), forward_model))
-
-        def configured_quota_fallback() -> Optional[str]:
-            if decision.backend_type != "platform":
-                return None
-            settings = config_manager.get_platform_settings(decision.backend_id)
-            candidate = str(settings.get("fallback_model") or "").strip()
-            if not candidate or candidate == forward_model:
-                return None
-            if (str(decision.backend_id), candidate) in attempted_platform_models:
-                return None
-            return candidate
-        payload_to_forward, custom_tool_conversions = _normalize_payload_for_backend(
-            optimized_data, decision_instance
-        )
-        if custom_tool_conversions:
-            logger.info(
-                "[proxy] converted %s custom tool(s) for local backend=%s",
-                custom_tool_conversions,
-                decision.backend_id,
-            )
-        forward_provider = (
-            decision.provider if decision.backend_type == "platform" else None
-        )
-        if (
-            safeguards_envelope
-            and not backend_supports_native_safeguards(forward_provider)
-        ):
-            payload_to_forward = strip_safeguards(payload_to_forward)
-        forward_body = json.dumps(
-            {**payload_to_forward, "model": forward_model}, ensure_ascii=False
-        ).encode("utf-8")
-        headers = dict(request.headers)
-        headers.pop("host", None)
-        headers.pop("content-length", None)
-        _ensure_bearer_from_api_key(headers)
-        cloud_account = None
-        generic_account = None
-        if decision.provider == "ollama-cloud":
-            account_id = str(decision.backend_id or "").rsplit(":", 1)[-1]
-            cloud_account = next(
-                (
-                    account for account in ollama_cloud_manager.get_accounts()
-                    if account.id == account_id
+                    if inst.get("backend_id") == decision.backend_id
                 ),
                 None,
             )
-            if cloud_account is None or not cloud_account.api_key:
-                await proxy_router.release(
-                    decision.backend_id, affinity_key=decision.affinity_key
+            if decision_instance is None:
+                decision_instance = next(
+                    (
+                        inst for inst in instances
+                        if inst.get("port") == decision.backend_port
+                    ),
+                    {"backend_type": decision.backend_type},
                 )
-                return JSONResponse(
-                    ProxyError(
-                        502,
-                        "Conta Ollama Cloud selecionada nao esta disponivel",
-                        code="backend_unreachable",
-                    ).payload(),
-                    status_code=502,
-                )
-            headers["authorization"] = f"Bearer {cloud_account.api_key}"
-            clean_path = path.strip("/")
-            while clean_path.startswith("v1/"):
-                clean_path = clean_path[3:].strip("/")
-            target_url = f"https://ollama.com/v1/{clean_path}"
-        elif decision.provider == "generic-openai":
-            account_id = str(decision.backend_id or "").rsplit(":", 1)[-1]
-            generic_account = next(
-                (
-                    account for account in generic_openai_manager.get_accounts()
-                    if account.id == account_id
-                ),
-                None,
-            )
-            if generic_account is None:
-                await proxy_router.release(
-                    decision.backend_id, affinity_key=decision.affinity_key
-                )
-                return JSONResponse(
-                    ProxyError(
-                        502,
-                        "Conta OpenAI genérica selecionada não está disponível",
-                        code="backend_unreachable",
-                    ).payload(),
-                    status_code=502,
-                )
-            if generic_account.api_type == "anthropic":
-                if generic_account.api_key:
-                    headers["x-api-key"] = generic_account.api_key
-                headers.setdefault("anthropic-version", "2023-06-01")
-                headers.pop("authorization", None)
-            else:
-                if generic_account.api_key:
-                    headers["authorization"] = f"Bearer {generic_account.api_key}"
-                headers.pop("x-api-key", None)
-            clean_path = path.strip("/")
-            while clean_path.startswith("v1/"):
-                clean_path = clean_path[3:].strip("/")
-            base = generic_account.base_url.rstrip('/')
-            if generic_account.api_type == "anthropic":
-                if not base.endswith("/v1") and not clean_path.startswith("v1/"):
-                    target_url = f"{base}/v1/{clean_path}"
-                else:
-                    target_url = f"{base}/{clean_path}"
-            else:
-                target_url = (
-                    f"{generic_account.base_url.rstrip('/')}/{clean_path}"
-                )
-        else:
-            clean_path = path.strip("/")
-            while clean_path.startswith("v1/"):
-                clean_path = clean_path[3:].strip("/")
-            target_url = f"http://127.0.0.1:{decision.backend_port}/v1/{clean_path}"
-        if request.url.query:
-            target_url = f"{target_url}?{request.url.query}"
-        backend_label = (
-            f"platform:{decision.provider or decision.backend_port}"
-            if decision.backend_type == "platform"
-            else f"local:{decision.backend_port}"
-        )
-        telemetry = {
-            "x-automanager-backend": str(decision.backend_port),
-            "x-automanager-backend-model": forward_model,
-            "x-automanager-backend-id": decision.backend_id,
-            "x-automanager-backend-type": decision.backend_type,
-        }
-        current_id = decision.backend_id or f"port:{decision.backend_port}"
 
-        async def _failover(
-            cause: str,
-            *,
-            status_code: Optional[int] = None,
-            response: Optional[httpx.Response] = None,
-            mark_unavailable: bool = True,
-        ):
-            nonlocal decision, failover_hops, optimized_data, forward_body
-            nonlocal prev_backend_key, transport_failover
-            nonlocal local_last_resort_used
-            failed_backend_ids.add(current_id)
-            failover_hops += 1
-
-            async def use_local_last_resort() -> bool:
-                nonlocal decision, local_last_resort_used
-                if local_last_resort_used:
-                    return False
-                replacement = await proxy_router.reassign_to_local_last_resort(
-                    decision.affinity_key,
-                    prompt_tokens=decision.prompt_tokens_estimated,
-                    required_context=decision.required_context_tokens,
-                    token_count_source=decision.token_count_source,
-                    required_capabilities=required_capabilities,
-                )
-                if replacement is None:
-                    return False
-                local_last_resort_used = True
-                await proxy_router.acquire(replacement.backend_id)
-                decision = replacement
-                return True
-
-            if failover_hops > _PROXY_MAX_FAILOVER_HOPS:
-                if await use_local_last_resort():
-                    return None
-                return JSONResponse(
-                    ProxyError(
-                        502, "Erro ao conectar na instancia do modelo",
-                        code="backend_unreachable",
-                    ).payload(),
-                    status_code=502,
-                )
-            logger.warning(
-                "[proxy] backend %s failed (%s) — failover hop %d excluding=%s",
-                decision.backend_port, cause, failover_hops,
-                sorted(failed_backend_ids),
-            )
-            if mark_unavailable:
-                if status_code == 429 and cloud_account is not None:
-                    await proxy_router.handle_http_error(
-                        429,
-                        cloud_account,
-                        retry_after=_platform_rate_limit_retry_after(response),
-                        reason=cause,
+            # Capability validation is independent from context optimization.
+            # Locals require an active mmproj; platforms use their explicit
+            # per-integration Vision checkbox (enabled by default).
+            if required_capabilities.vision:
+                capability_instance = decision_instance
+                capability_metadata = None
+                if decision.backend_type == "platform":
+                    provider = str(
+                        decision_instance.get("provider") or decision.provider or ""
+                    ).strip().lower()
+                    config_backend_id = str(decision.backend_id or "")
+                    if provider == "ollama-cloud":
+                        config_backend_id = "platform:ollama-cloud"
+                    platform_config = config_manager.get_platform_settings(
+                        config_backend_id
                     )
-                elif status_code == 429 and decision.backend_type == "platform":
-                    await proxy_router.mark_backend_rate_limited(
-                        current_id,
-                        _platform_rate_limit_retry_after(response),
+                    capability_instance = {
+                        **decision_instance,
+                        "config": {
+                            **(decision_instance.get("config") or {}),
+                            "vision_enabled": platform_config.get(
+                                "vision_enabled", True
+                            ),
+                        },
+                    }
+                    capability_metadata = _platform_model_metadata(
+                        provider,
+                        str(decision.internal_model or data.get("model") or ""),
                     )
-                else:
-                    await proxy_router.mark_backend_unavailable(
-                        current_id,
-                        _proxy_failure_cooldown(status_code, response),
-                        reason=cause,
+                target_capabilities = derive_target_capabilities(
+                    capability_instance, capability_metadata
+                )
+                if "vision" not in target_capabilities:
+                    rejected_id = decision.backend_id or f"port:{decision.backend_port}"
+                    failed_backend_ids.add(rejected_id)
+                    logger.warning(
+                        "[proxy] rejecting image route backend=%s model=%s: "
+                        "Vision is not active",
+                        decision.backend_port,
+                        decision.internal_model,
                     )
-            try:
-                new_decision = await proxy_router.reassign(
-                    decision.affinity_key,
-                    exclude_backend_ids=failed_backend_ids,
-                    reason="reassign_upstream_error",
-                    prompt_tokens=decision.prompt_tokens_estimated,
-                    required_context=decision.required_context_tokens,
-                    token_count_source=decision.token_count_source,
-                    required_capabilities=required_capabilities,
-                )
-            except ProxyError as pe:
-                if await use_local_last_resort():
-                    return None
-                return JSONResponse(pe.payload(), status_code=pe.status_code)
-            if new_decision is None:
-                if await use_local_last_resort():
-                    return None
-                return JSONResponse(
-                    ProxyError(
-                        502, "Erro ao conectar na instancia do modelo",
-                        code="backend_unreachable",
-                    ).payload(),
-                    status_code=502,
-                )
-            await proxy_router.acquire(new_decision.backend_id)
-
-            # Reavaliar destino diferente: reotimizar payload para novo budget
-            new_backend_key = new_decision.backend_id or f"port:{new_decision.backend_port}"
-            is_different_backend = new_backend_key != prev_backend_key
-            if is_different_backend:
-                transport_failover = True
-                logger.info(
-                    "[proxy] failover to different backend %s — "
-                    "re-optimizing payload for new target budget",
-                    new_decision.backend_port,
-                )
-                # Reavaliação do contexto otimizador para novo destino
-                new_instance = None
-                for inst in _hybrid_status().get("instances", []):
-                    if (
-                        inst.get("backend_id") == new_decision.backend_id
-                        or inst.get("port") == new_decision.backend_port
-                    ):
-                        new_instance = inst
-                        break
-                if new_instance is not None and co_enabled:
+                    await proxy_router.release(
+                        decision.backend_id, affinity_key=decision.affinity_key
+                    )
+                    active_slot_backend_id = None
                     try:
-                        new_opt = await context_optimizer.optimize(
-                            payload=data,
-                            backend_info=new_instance,
-                            # A cloud limit is advisory only.  Let the new
-                            # provider answer instead of rejecting during
-                            # failover re-optimization.
-                            model_metadata=None,
-                            cost_optimization=True,
+                        replacement = await proxy_router.reassign(
+                            decision.affinity_key,
+                            exclude_backend_ids=failed_backend_ids,
+                            reason="reassign_vision_required",
+                            required_capabilities=required_capabilities,
                         )
-                        optimized_data = new_opt.safe_payload
-                        logger.info(
-                            "[proxy] failover re-optimization strategy=%s "
-                            "cost=%d",
-                            new_opt.audit.strategy,
-                            new_opt.audit.optimized_cost,
-                        )
-                    except ContextTooLargeError:
-                        await proxy_router.release(
-                            new_decision.backend_id, affinity_key=new_decision.affinity_key
-                        )
+                    except ProxyError:
+                        replacement = None
+                    if replacement is None:
                         return JSONResponse(
                             ProxyError(
-                                413,
-                                "O contexto excede o limite do novo backend",
-                                code="context_too_large",
+                                422,
+                                "A requisicao contem imagem, mas nenhum modelo com "
+                                "Vision ativo esta disponivel",
+                                code="vision_backend_unavailable",
                             ).payload(),
-                            status_code=413,
+                            status_code=422,
                         )
-                    except Exception as opt_err:
-                        logger.warning(
-                            "[proxy] failover re-optimization error: %s — "
-                            "falling back to cached optimized_data",
-                            opt_err,
-                        )
-                prev_backend_key = new_backend_key
+                    await proxy_router.acquire(replacement.backend_id)
+                    decision = replacement
+                    active_slot_backend_id = decision.backend_id
+                    active_slot_affinity_key = decision.affinity_key
+                    continue
 
-            new_decision.prompt_tokens_estimated = decision.prompt_tokens_estimated
-            new_decision.required_context_tokens = decision.required_context_tokens
-            new_decision.token_count_source = decision.token_count_source
-            decision = new_decision
-            return None
+            forward_model = await _resolve_forward_model(
+                decision.internal_model,
+                decision_instance,
+                instances,
+                route_headers,
+            )
+            attempted_platform_models.add((str(decision.backend_id), forward_model))
 
-        try:
-            if is_stream:
-                # Plataforma e local: SSE ponta a ponta. Retry só na abertura
-                # (antes de entregar bytes ao cliente).
-                upstream, upstream_byte_iter = await _proxy_open_stream_with_retry(
-                    target_url,
-                    content=forward_body,
-                    headers=headers,
-                    backend_label=backend_label,
-                    retry_rate_limits=decision.backend_type != "platform",
+            def configured_quota_fallback() -> Optional[str]:
+                if decision.backend_type != "platform":
+                    return None
+                settings = config_manager.get_platform_settings(decision.backend_id)
+                candidate = str(settings.get("fallback_model") or "").strip()
+                if not candidate or candidate == forward_model:
+                    return None
+                if (str(decision.backend_id), candidate) in attempted_platform_models:
+                    return None
+                return candidate
+            payload_to_forward, custom_tool_conversions = _normalize_payload_for_backend(
+                optimized_data, decision_instance
+            )
+            opencode_custom_names = custom_tool_names(optimized_data) if decision.provider == "generic-openai" and custom_tool_conversions else set()
+            if custom_tool_conversions:
+                logger.info(
+                    "[proxy] applied %s compatibility conversion(s) for backend=%s",
+                    custom_tool_conversions,
+                    decision.backend_id,
                 )
-                log_manager.record_proxy_request(
-                    path=f"/v1/{path}",
-                    received_payload=received_payload or data,
-                    forwarded_payload=payload_to_forward | {"model": forward_model},
-                    backend={
-                        "id": decision.backend_id,
-                        "port": decision.backend_port,
-                        "type": decision.backend_type,
-                        "provider": decision.provider,
-                        "model": forward_model,
-                    },
-                    status_code=upstream.status_code,
-                    duration_ms=round(
-                        (time.perf_counter() - request_started) * 1000, 2
+            forward_provider = (
+                decision.provider if decision.backend_type == "platform" else None
+            )
+            if (
+                safeguards_envelope
+                and not backend_supports_native_safeguards(forward_provider)
+            ):
+                payload_to_forward = strip_safeguards(payload_to_forward)
+            forward_body = json.dumps(
+                {**payload_to_forward, "model": forward_model}, ensure_ascii=False
+            ).encode("utf-8")
+            headers = dict(request.headers)
+            headers.pop("host", None)
+            headers.pop("content-length", None)
+            _ensure_bearer_from_api_key(headers)
+            cloud_account = None
+            generic_account = None
+            if decision.provider == "ollama-cloud":
+                account_id = str(decision.backend_id or "").rsplit(":", 1)[-1]
+                cloud_account = next(
+                    (
+                        account for account in ollama_cloud_manager.get_accounts()
+                        if account.id == account_id
                     ),
-                    stream=True,
+                    None,
                 )
-                if cloud_account is not None and upstream.status_code == 403:
-                    await upstream.aread()
-                    subscription_denied = _ollama_subscription_denied(upstream)
-                    if subscription_denied:
+                if cloud_account is None or not cloud_account.api_key:
+                    await proxy_router.release(
+                        decision.backend_id, affinity_key=decision.affinity_key
+                    )
+                    active_slot_backend_id = None
+                    return JSONResponse(
+                        ProxyError(
+                            502,
+                            "Conta Ollama Cloud selecionada nao esta disponivel",
+                            code="backend_unreachable",
+                        ).payload(),
+                        status_code=502,
+                    )
+                headers["authorization"] = f"Bearer {cloud_account.api_key}"
+                clean_path = path.strip("/")
+                while clean_path.startswith("v1/"):
+                    clean_path = clean_path[3:].strip("/")
+                target_url = f"https://ollama.com/v1/{clean_path}"
+            elif decision.provider == "generic-openai":
+                account_id = str(decision.backend_id or "").rsplit(":", 1)[-1]
+                generic_account = next(
+                    (
+                        account for account in generic_openai_manager.get_accounts()
+                        if account.id == account_id
+                    ),
+                    None,
+                )
+                if generic_account is None:
+                    await proxy_router.release(
+                        decision.backend_id, affinity_key=decision.affinity_key
+                    )
+                    active_slot_backend_id = None
+                    return JSONResponse(
+                        ProxyError(
+                            502,
+                            "Conta OpenAI genérica selecionada não está disponível",
+                            code="backend_unreachable",
+                        ).payload(),
+                        status_code=502,
+                    )
+                generic_account.add_session_header(headers, decision.affinity_key)
+                if generic_account.api_type == "anthropic":
+                    if generic_account.api_key:
+                        headers["x-api-key"] = generic_account.api_key
+                    headers.setdefault("anthropic-version", "2023-06-01")
+                    headers.pop("authorization", None)
+                else:
+                    if generic_account.api_key:
+                        headers["authorization"] = f"Bearer {generic_account.api_key}"
+                    headers.pop("x-api-key", None)
+                clean_path = path.strip("/")
+                while clean_path.startswith("v1/"):
+                    clean_path = clean_path[3:].strip("/")
+                base = generic_account.base_url.rstrip('/')
+                if generic_account.api_type == "anthropic":
+                    if not base.endswith("/v1") and not clean_path.startswith("v1/"):
+                        target_url = f"{base}/v1/{clean_path}"
+                    else:
+                        target_url = f"{base}/{clean_path}"
+                else:
+                    target_url = (
+                        f"{generic_account.base_url.rstrip('/')}/{clean_path}"
+                    )
+            else:
+                clean_path = path.strip("/")
+                while clean_path.startswith("v1/"):
+                    clean_path = clean_path[3:].strip("/")
+                target_url = f"http://127.0.0.1:{decision.backend_port}/v1/{clean_path}"
+            if request.url.query:
+                target_url = f"{target_url}?{request.url.query}"
+            backend_label = (
+                f"platform:{decision.provider or decision.backend_port}"
+                if decision.backend_type == "platform"
+                else f"local:{decision.backend_port}"
+            )
+            telemetry = {
+                "x-automanager-backend": str(decision.backend_port),
+                "x-automanager-backend-model": forward_model,
+                "x-automanager-backend-id": decision.backend_id,
+                "x-automanager-backend-type": decision.backend_type,
+            }
+            current_id = decision.backend_id or f"port:{decision.backend_port}"
+
+            async def _failover(
+                cause: str,
+                *,
+                status_code: Optional[int] = None,
+                response: Optional[httpx.Response] = None,
+                mark_unavailable: bool = True,
+            ):
+                nonlocal decision, failover_hops, optimized_data, forward_body
+                nonlocal prev_backend_key, transport_failover
+                nonlocal local_last_resort_used
+                nonlocal active_slot_backend_id, active_slot_affinity_key
+
+                # Non-retryable client errors (HTTP 400, 404, 422 without context
+                # overflow) must not trigger failover to another backend.
+                # Rate limits (429), server errors (5xx), connection/transport
+                # errors, and context overflow MUST failover to available backends.
+                context_overflow = (
+                    response is not None
+                    and _is_context_overflow_response(response)
+                )
+                is_retryable = (
+                    status_code is None
+                    or _is_retryable_upstream_status(status_code)
+                    or status_code in (401, 403)
+                    or context_overflow
+                )
+                if not is_retryable:
+                    if response is not None and status_code is not None:
+                        return Response(
+                            content=response.content,
+                            status_code=status_code,
+                            headers=_filter_proxy_headers(dict(response.headers)),
+                            media_type=response.headers.get("content-type"),
+                        )
+                    message = (
+                        "O destino selecionado não produziu uma resposta válida"
+                        if "SSE" in cause or "evento" in cause
+                        else "Falha ao conectar ao destino selecionado"
+                    )
+                    return JSONResponse(
+                        ProxyError(502, message, code="upstream_unavailable").payload(),
+                        status_code=502,
+                    )
+                failed_backend_ids.add(current_id)
+                failover_hops += 1
+
+                async def use_local_last_resort() -> bool:
+                    nonlocal decision, local_last_resort_used
+                    nonlocal active_slot_backend_id, active_slot_affinity_key
+                    if local_last_resort_used:
+                        return False
+                    replacement = await proxy_router.reassign_to_local_last_resort(
+                        decision.affinity_key,
+                        prompt_tokens=decision.prompt_tokens_estimated,
+                        required_context=decision.required_context_tokens,
+                        token_count_source=decision.token_count_source,
+                        required_capabilities=required_capabilities,
+                    )
+                    if replacement is None:
+                        return False
+                    local_last_resort_used = True
+                    await proxy_router.acquire(replacement.backend_id)
+                    decision = replacement
+                    active_slot_backend_id = decision.backend_id
+                    active_slot_affinity_key = decision.affinity_key
+                    return True
+
+                if failover_hops > _PROXY_MAX_FAILOVER_HOPS:
+                    if await use_local_last_resort():
+                        return None
+                    return JSONResponse(
+                        ProxyError(
+                            502, "Erro ao conectar na instancia do modelo",
+                            code="backend_unreachable",
+                        ).payload(),
+                        status_code=502,
+                    )
+                logger.warning(
+                    "[proxy] backend %s failed (%s) — failover hop %d excluding=%s",
+                    decision.backend_port, cause, failover_hops,
+                    sorted(failed_backend_ids),
+                )
+                if mark_unavailable:
+                    if status_code == 429 and cloud_account is not None:
+                        await proxy_router.handle_http_error(
+                            429,
+                            cloud_account,
+                            retry_after=_platform_rate_limit_retry_after(response),
+                            reason=cause,
+                        )
+                    elif decision.provider == "generic-openai" or current_id.startswith("platform:generic-openai"):
+                        logger.info(
+                            "[proxy] skipping cooldown for generic api backend=%s cause=%s",
+                            current_id, cause,
+                        )
+                    elif status_code == 429 and decision.backend_type == "platform":
+                        await proxy_router.mark_backend_rate_limited(
+                            current_id,
+                            _proxy_failure_cooldown(status_code, response),
+                        )
+                    elif status_code is None or status_code in (408, 425) or status_code >= 500:
+                        await proxy_router.mark_backend_unavailable(
+                            current_id,
+                            _proxy_failure_cooldown(status_code, response),
+                            reason=cause,
+                        )
+                    else:
+                        logger.info(
+                            "[proxy] not cooling backend after definitive HTTP %s: %s",
+                            status_code,
+                            current_id,
+                        )
+                try:
+                    new_decision = await proxy_router.reassign(
+                        decision.affinity_key,
+                        exclude_backend_ids=failed_backend_ids,
+                        reason="reassign_upstream_error",
+                        prompt_tokens=decision.prompt_tokens_estimated,
+                        required_context=decision.required_context_tokens,
+                        token_count_source=decision.token_count_source,
+                        required_capabilities=required_capabilities,
+                    )
+                except ProxyError as pe:
+                    if await use_local_last_resort():
+                        return None
+                    return JSONResponse(pe.payload(), status_code=pe.status_code)
+                if new_decision is None:
+                    if await use_local_last_resort():
+                        return None
+                    return JSONResponse(
+                        ProxyError(
+                            502, "Erro ao conectar na instancia do modelo",
+                            code="backend_unreachable",
+                        ).payload(),
+                        status_code=502,
+                    )
+                await proxy_router.acquire(new_decision.backend_id)
+                active_slot_backend_id = new_decision.backend_id
+                active_slot_affinity_key = new_decision.affinity_key
+
+                # Reavaliar destino diferente: reotimizar payload para novo budget
+                new_backend_key = new_decision.backend_id or f"port:{new_decision.backend_port}"
+                is_different_backend = new_backend_key != prev_backend_key
+                if is_different_backend:
+                    transport_failover = True
+                    logger.info(
+                        "[proxy] failover to different backend %s — "
+                        "re-optimizing payload for new target budget",
+                        new_decision.backend_port,
+                    )
+                    # Reavaliação do contexto otimizador para novo destino
+                    new_instance = None
+                    for inst in _hybrid_status().get("instances", []):
+                        if (
+                            inst.get("backend_id") == new_decision.backend_id
+                            or inst.get("port") == new_decision.backend_port
+                        ):
+                            new_instance = inst
+                            break
+                    if new_instance is not None and co_enabled:
+                        try:
+                            new_opt = await context_optimizer.optimize(
+                                payload=data,
+                                backend_info=new_instance,
+                                # A cloud limit is advisory only.  Let the new
+                                # provider answer instead of rejecting during
+                                # failover re-optimization.
+                                model_metadata=None,
+                                cost_optimization=True,
+                            )
+                            optimized_data = new_opt.safe_payload
+                            logger.info(
+                                "[proxy] failover re-optimization strategy=%s "
+                                "cost=%d",
+                                new_opt.audit.strategy,
+                                new_opt.audit.optimized_cost,
+                            )
+                        except ContextTooLargeError:
+                            await proxy_router.release(
+                                new_decision.backend_id, affinity_key=new_decision.affinity_key
+                            )
+                            active_slot_backend_id = None
+                            return JSONResponse(
+                                ProxyError(
+                                    413,
+                                    "O contexto excede o limite do novo backend",
+                                    code="context_too_large",
+                                ).payload(),
+                                status_code=413,
+                            )
+                        except Exception as opt_err:
+                            logger.warning(
+                                "[proxy] failover re-optimization error: %s — "
+                                "falling back to cached optimized_data",
+                                opt_err,
+                            )
+                    prev_backend_key = new_backend_key
+
+                new_decision.prompt_tokens_estimated = decision.prompt_tokens_estimated
+                new_decision.required_context_tokens = decision.required_context_tokens
+                new_decision.token_count_source = decision.token_count_source
+                decision = new_decision
+                return None
+
+            try:
+                if is_stream:
+                    # Plataforma e local: SSE ponta a ponta. Retry só na abertura
+                    # (antes de entregar bytes ao cliente).
+                    upstream, upstream_byte_iter = await _proxy_open_stream_with_retry(
+                        target_url,
+                        content=forward_body,
+                        headers=headers,
+                        backend_label=backend_label,
+                        retry_rate_limits=decision.backend_type != "platform",
+                    )
+                    log_manager.record_proxy_request(
+                        path=f"/v1/{path}",
+                        received_payload=received_payload or data,
+                        forwarded_payload=payload_to_forward | {"model": forward_model},
+                        backend={
+                            "id": decision.backend_id,
+                            "port": decision.backend_port,
+                            "type": decision.backend_type,
+                            "provider": decision.provider,
+                            "model": forward_model,
+                        },
+                        status_code=upstream.status_code,
+                        duration_ms=round(
+                            (time.perf_counter() - request_started) * 1000, 2
+                        ),
+                        stream=True,
+                    )
+                    if cloud_account is not None and upstream.status_code == 403:
+                        await upstream.aread()
+                        subscription_denied = _ollama_subscription_denied(upstream)
+                        if subscription_denied:
+                            config_manager.record_ollama_cloud_model_denial(
+                                forward_model, cloud_account.id
+                            )
+                        await upstream.aclose()
+                        await proxy_router.release(
+                            decision.backend_id, affinity_key=decision.affinity_key
+                        )
+                        active_slot_backend_id = None
+                        err = await _failover(
+                            (
+                                "HTTP 403 subscription_required"
+                                if subscription_denied
+                                else "HTTP 403"
+                            ),
+                            status_code=403,
+                            response=upstream,
+                            mark_unavailable=not subscription_denied,
+                        )
+                        if err is not None:
+                            return err
+                        continue
+                    context_overflow = False
+                    if upstream.status_code in (400, 413, 422):
+                        await upstream.aread()
+                        context_overflow = _is_context_overflow_response(upstream)
+                    if context_overflow or _is_retryable_upstream_status(upstream.status_code):
+                        status = upstream.status_code
+                        failed_response = upstream
+                        await upstream.aread()
+                        await upstream.aclose()
+                        await proxy_router.release(
+                            decision.backend_id, affinity_key=decision.affinity_key
+                        )
+                        active_slot_backend_id = None
+                        quota_fallback = (
+                            configured_quota_fallback() if status == 429 else None
+                        )
+                        if quota_fallback:
+                            logger.warning(
+                                "[proxy] platform model=%s rate limited; retrying "
+                                "same backend=%s with configured fallback=%s",
+                                forward_model,
+                                decision.backend_id,
+                                quota_fallback,
+                            )
+                            attempted_platform_models.add(
+                                (str(decision.backend_id), quota_fallback)
+                            )
+                            decision.internal_model = quota_fallback
+                            await proxy_router.acquire(decision.backend_id)
+                            active_slot_backend_id = decision.backend_id
+                            continue
+                        err = await _failover(
+                            f"HTTP {status}",
+                            status_code=status,
+                            response=failed_response,
+                        )
+                        if err is not None:
+                            return err
+                        continue
+
+                    async def stream_generator(response=upstream, dec=decision):
+                        usage_holder: Dict[str, Any] = {}
+                        try:
+                            guarded_stream = guard_sse_stream(
+                                upstream_byte_iter or response.aiter_bytes()
+                            )
+                            if not _is_anthropic_messages_path(path):
+                                guarded_stream = repair_plain_json_tool_call_stream(
+                                    guarded_stream, payload_to_forward.get("tools")
+                                )
+                            if opencode_custom_names:
+                                guarded_stream = restore_custom_tool_stream(guarded_stream, opencode_custom_names)
+                            if dec.rewrite:
+                                # Reescrita por linha (ADR-006)
+                                out_stream = rewrite_sse_stream(
+                                    guarded_stream, client_model or dec.external_model,
+                                    usage_holder,
+                                )
+                            else:
+                                # Backend principal: repasse bruto, sem parse
+                                out_stream = guarded_stream
+                            if safeguards_envelope:
+                                out_stream = attach_safeguard_results_to_sse(
+                                    out_stream, safeguards_envelope
+                                )
+                            async for chunk in out_stream:
+                                yield chunk
+                        except (httpx.ReadError, httpx.ReadTimeout) as exc:
+                            # Depois que bytes chegaram nao e seguro reiniciar a
+                            # chamada escondendo duplicacoes/tool calls. Feche a
+                            # resposta como falha de transporte e abra o circuito:
+                            # o Cursor refaz a chamada na proxima conta livre.
+                            logger.error(
+                                "[proxy] stream incompleto backend=%s: %s",
+                                dec.backend_id,
+                                exc,
+                            )
+                            if not (
+                                dec.provider == "generic-openai"
+                                or (dec.backend_id and dec.backend_id.startswith("platform:generic-openai"))
+                            ):
+                                await proxy_router.mark_backend_unavailable(
+                                    dec.backend_id,
+                                    _PROXY_BACKEND_COOLDOWN_SECONDS,
+                                    reason="incomplete_stream",
+                                )
+                            raise
+                        finally:
+                            await response.aclose()
+                            await proxy_router.release(
+                                dec.backend_id,
+                                affinity_key=dec.affinity_key,
+                                usage=usage_holder.get("usage"),
+                            )
+
+                    response_headers = _filter_proxy_headers(dict(upstream.headers))
+                    response_headers.update(telemetry)
+                    if decision.backend_type == "platform":
+                        _observe_platform_quota_headers(decision.provider, upstream)
+                    active_slot_backend_id = None  # Transferred to stream_generator
+                    return StreamingResponse(
+                        stream_generator(),
+                        status_code=upstream.status_code,
+                        media_type="text/event-stream",
+                        headers=response_headers,
+                    )
+
+                usage: Optional[Dict[str, Any]] = None
+                failover_cause: Optional[str] = None
+                failover_status: Optional[int] = None
+                failover_mark_unavailable = True
+                quota_fallback: Optional[str] = None
+                try:
+                    resp = await _proxy_post_with_retry(
+                        target_url,
+                        content=forward_body,
+                        headers=headers,
+                        backend_label=backend_label,
+                        retry_rate_limits=decision.backend_type != "platform",
+                    )
+                    log_manager.record_proxy_request(
+                        path=f"/v1/{path}",
+                        received_payload=received_payload or data,
+                        forwarded_payload=payload_to_forward | {"model": forward_model},
+                        backend={
+                            "id": decision.backend_id,
+                            "port": decision.backend_port,
+                            "type": decision.backend_type,
+                            "provider": decision.provider,
+                            "model": forward_model,
+                        },
+                        status_code=resp.status_code,
+                        duration_ms=round(
+                            (time.perf_counter() - request_started) * 1000, 2
+                        ),
+                        stream=False,
+                    )
+                    if (
+                        cloud_account is not None
+                        and _ollama_subscription_denied(resp)
+                    ):
                         config_manager.record_ollama_cloud_model_denial(
                             forward_model, cloud_account.id
                         )
-                    await upstream.aclose()
+                        failover_cause = "HTTP 403 subscription_required"
+                        failover_status = 403
+                        failover_mark_unavailable = False
+                    elif _is_context_overflow_response(resp) or _is_retryable_upstream_status(resp.status_code):
+                        failover_cause = f"HTTP {resp.status_code}"
+                        failover_status = resp.status_code
+                    else:
+                        content = resp.content
+                        if opencode_custom_names:
+                            content = restore_custom_tool_response(content, opencode_custom_names)
+                        content, usage = rewrite_json_model(
+                            content, client_model or decision.external_model
+                        )
+                        if safeguards_envelope:
+                            content = attach_safeguard_results_to_json(
+                                content, safeguards_envelope
+                            )
+                        response_headers = _filter_proxy_headers(dict(resp.headers))
+                        response_headers.update(telemetry)
+                        if decision.backend_type == "platform":
+                            _observe_platform_quota_headers(decision.provider, resp)
+                        return Response(
+                            content=content,
+                            status_code=resp.status_code,
+                            headers=response_headers,
+                            media_type=resp.headers.get("content-type"),
+                        )
+                finally:
                     await proxy_router.release(
-                        decision.backend_id, affinity_key=decision.affinity_key
+                        decision.backend_id,
+                        affinity_key=decision.affinity_key,
+                        usage=usage,
                     )
-                    err = await _failover(
-                        (
-                            "HTTP 403 subscription_required"
-                            if subscription_denied
-                            else "HTTP 403"
-                        ),
-                        status_code=403,
-                        response=upstream,
-                        mark_unavailable=not subscription_denied,
-                    )
-                    if err is not None:
-                        return err
-                    continue
-                if _is_retryable_upstream_status(upstream.status_code):
-                    status = upstream.status_code
-                    failed_response = upstream
-                    await upstream.aread()
-                    await upstream.aclose()
-                    await proxy_router.release(
-                        decision.backend_id, affinity_key=decision.affinity_key
-                    )
+                    active_slot_backend_id = None
+                if failover_cause:
                     quota_fallback = (
-                        configured_quota_fallback() if status == 429 else None
+                        configured_quota_fallback() if failover_status == 429 else None
                     )
                     if quota_fallback:
                         logger.warning(
@@ -3764,183 +4512,43 @@ async def _smart_proxy_forward(
                         )
                         decision.internal_model = quota_fallback
                         await proxy_router.acquire(decision.backend_id)
+                        active_slot_backend_id = decision.backend_id
                         continue
                     err = await _failover(
-                        f"HTTP {status}",
-                        status_code=status,
-                        response=failed_response,
+                        failover_cause,
+                        status_code=failover_status,
+                        response=resp,
+                        mark_unavailable=failover_mark_unavailable,
                     )
                     if err is not None:
                         return err
                     continue
-
-                async def stream_generator(response=upstream, dec=decision):
-                    usage_holder: Dict[str, Any] = {}
-                    try:
-                        guarded_stream = guard_sse_stream(
-                            upstream_byte_iter or response.aiter_bytes()
-                        )
-                        if not _is_anthropic_messages_path(path):
-                            guarded_stream = repair_plain_json_tool_call_stream(
-                                guarded_stream, payload_to_forward.get("tools")
-                            )
-                        if dec.rewrite:
-                            # Reescrita por linha (ADR-006)
-                            out_stream = rewrite_sse_stream(
-                                guarded_stream, client_model or dec.external_model,
-                                usage_holder,
-                            )
-                        else:
-                            # Backend principal: repasse bruto, sem parse
-                            out_stream = guarded_stream
-                        if safeguards_envelope:
-                            out_stream = attach_safeguard_results_to_sse(
-                                out_stream, safeguards_envelope
-                            )
-                        async for chunk in out_stream:
-                            yield chunk
-                    except (httpx.ReadError, httpx.ReadTimeout) as exc:
-                        # Depois que bytes chegaram nao e seguro reiniciar a
-                        # chamada escondendo duplicacoes/tool calls. Feche a
-                        # resposta como falha de transporte e abra o circuito:
-                        # o Cursor refaz a chamada na proxima conta livre.
-                        logger.error(
-                            "[proxy] stream incompleto backend=%s: %s",
-                            dec.backend_id,
-                            exc,
-                        )
-                        await proxy_router.mark_backend_unavailable(
-                            dec.backend_id,
-                            _PROXY_BACKEND_COOLDOWN_SECONDS,
-                            reason="incomplete_stream",
-                        )
-                        raise
-                    finally:
-                        await response.aclose()
-                        await proxy_router.release(
-                            dec.backend_id,
-                            affinity_key=dec.affinity_key,
-                            usage=usage_holder.get("usage"),
-                        )
-
-                response_headers = _filter_proxy_headers(dict(upstream.headers))
-                response_headers.update(telemetry)
-                if decision.backend_type == "platform":
-                    _observe_platform_quota_headers(decision.provider, upstream)
-                return StreamingResponse(
-                    stream_generator(),
-                    status_code=upstream.status_code,
-                    media_type="text/event-stream",
-                    headers=response_headers,
+            except httpx.RequestError as exc:
+                logger.warning(
+                    "[proxy] backend %s unavailable: %s", decision.backend_port, exc
                 )
-
-            usage: Optional[Dict[str, Any]] = None
-            failover_cause: Optional[str] = None
-            failover_status: Optional[int] = None
-            failover_mark_unavailable = True
-            quota_fallback: Optional[str] = None
-            try:
-                resp = await _proxy_post_with_retry(
-                    target_url,
-                    content=forward_body,
-                    headers=headers,
-                    backend_label=backend_label,
-                    retry_rate_limits=decision.backend_type != "platform",
-                )
-                log_manager.record_proxy_request(
-                    path=f"/v1/{path}",
-                    received_payload=received_payload or data,
-                    forwarded_payload=payload_to_forward | {"model": forward_model},
-                    backend={
-                        "id": decision.backend_id,
-                        "port": decision.backend_port,
-                        "type": decision.backend_type,
-                        "provider": decision.provider,
-                        "model": forward_model,
-                    },
-                    status_code=resp.status_code,
-                    duration_ms=round(
-                        (time.perf_counter() - request_started) * 1000, 2
-                    ),
-                    stream=False,
-                )
-                if (
-                    cloud_account is not None
-                    and _ollama_subscription_denied(resp)
-                ):
-                    config_manager.record_ollama_cloud_model_denial(
-                        forward_model, cloud_account.id
+                if is_stream and active_slot_backend_id is not None:
+                    # Slot ainda reservado (o gerador não chegou a rodar)
+                    await proxy_router.release(
+                        decision.backend_id, affinity_key=decision.affinity_key
                     )
-                    failover_cause = "HTTP 403 subscription_required"
-                    failover_status = 403
-                    failover_mark_unavailable = False
-                elif _is_retryable_upstream_status(resp.status_code):
-                    failover_cause = f"HTTP {resp.status_code}"
-                    failover_status = resp.status_code
-                    if resp.status_code == 429:
-                        quota_fallback = configured_quota_fallback()
-                else:
-                    content = resp.content
-                    content, usage = rewrite_json_model(
-                        content, client_model or decision.external_model
-                    )
-                    if safeguards_envelope:
-                        content = attach_safeguard_results_to_json(
-                            content, safeguards_envelope
-                        )
-                    response_headers = _filter_proxy_headers(dict(resp.headers))
-                    response_headers.update(telemetry)
-                    if decision.backend_type == "platform":
-                        _observe_platform_quota_headers(decision.provider, resp)
-                    return Response(
-                        content=content,
-                        status_code=resp.status_code,
-                        headers=response_headers,
-                        media_type=resp.headers.get("content-type"),
-                    )
-            finally:
-                await proxy_router.release(
-                    decision.backend_id,
-                    affinity_key=decision.affinity_key,
-                    usage=usage,
-                )
-            if failover_cause:
-                if quota_fallback:
-                    logger.warning(
-                        "[proxy] platform model=%s rate limited; retrying "
-                        "same backend=%s with configured fallback=%s",
-                        forward_model,
-                        decision.backend_id,
-                        quota_fallback,
-                    )
-                    attempted_platform_models.add(
-                        (str(decision.backend_id), quota_fallback)
-                    )
-                    decision.internal_model = quota_fallback
-                    await proxy_router.acquire(decision.backend_id)
-                    continue
-                err = await _failover(
-                    failover_cause,
-                    status_code=failover_status,
-                    response=resp,
-                    mark_unavailable=failover_mark_unavailable,
-                )
+                    active_slot_backend_id = None
+                err = await _failover(str(exc))
                 if err is not None:
                     return err
                 continue
-        except httpx.RequestError as exc:
-            logger.warning(
-                "[proxy] backend %s unavailable: %s", decision.backend_port, exc
-            )
-            if is_stream:
-                # Slot ainda reservado (o gerador não chegou a rodar)
+    finally:
+        if active_slot_backend_id is not None:
+            try:
                 await proxy_router.release(
-                    decision.backend_id, affinity_key=decision.affinity_key
+                    active_slot_backend_id,
+                    affinity_key=active_slot_affinity_key,
                 )
-            err = await _failover(str(exc))
-            if err is not None:
-                return err
-            continue
+            except Exception as e:
+                logger.warning(
+                    "[proxy] error releasing leaked slot in finally for backend %s: %s",
+                    active_slot_backend_id, e,
+                )
 
 
 @app.api_route("/messages", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
@@ -4004,8 +4612,8 @@ async def openai_proxy(
             if callable(runtime_state)
             else {}
         )
-    if generic_state.get("active") and not generic_openai_catalog.all_models:
-        await generic_openai_manager.refresh_catalog()
+    if generic_state.get("active"):
+        await _ensure_generic_openai_model_registry(instances)
     if has_ollama_cloud:
         # Register bare provider IDs before model aliases and routing are
         # resolved (e.g. ``gemma4:31b`` must select Ollama Cloud, not Codex).
@@ -4060,6 +4668,14 @@ async def openai_proxy(
         _reject_removed_model_alias(str(requested_model), instances)
         data, external_model_name = _prepare_request_model(data, instances)
         requested_model = data.get("model")
+        if external_model_name is not None and requested_model:
+            # Alias targets backed by OpenCode Go must retain provider
+            # ownership even when its model catalog endpoint is unavailable.
+            # Otherwise an upstream error can send a GLM ID to Codex.
+            if any(account.is_opencode_go for account in generic_openai_manager.get_accounts()):
+                register_platform_bare_model(
+                    str(requested_model), provider="generic-openai"
+                )
         if body and data:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
 
@@ -4094,6 +4710,7 @@ async def openai_proxy(
                 data,
                 client_model=client_requested_model,
                 received_payload=received_payload,
+                alias_target=alias_requested,
             )
 
     target_instance = _find_target_instance(instances, requested_model)
@@ -4123,12 +4740,14 @@ async def openai_proxy(
     forward_model = await _resolve_forward_model(
         str(requested_model or ""), target_instance, instances, route_headers
     )
+    original_custom_names = custom_tool_names(data)
     data, custom_tool_conversions = _normalize_payload_for_backend(
         data, target_instance
     )
+    opencode_custom_names = original_custom_names if target_instance.get("provider") == "generic-openai" and custom_tool_conversions else set()
     if custom_tool_conversions:
         logger.info(
-            "[proxy] converted %s custom tool(s) for direct local backend=%s",
+            "[proxy] applied %s compatibility conversion(s) for direct backend=%s",
             custom_tool_conversions,
             target_instance.get("backend_id") or target_instance.get("port"),
         )
@@ -4160,27 +4779,6 @@ async def openai_proxy(
         client_requested_model, target_instance, instances
     )
 
-    if request.method == "POST" and path_norm in {"chat/completions", "messages"}:
-        context_limit = _local_context_limit(target_instance)
-        if context_limit is not None:
-            token_budget = await _count_request_tokens(
-                data, [target_instance], route_headers
-            )
-            if token_budget.required_context > context_limit:
-                logger.warning(
-                    "[proxy] direct request rejected: context_too_large "
-                    "backend=%s prompt_tokens=%s required_context=%s "
-                    "max_context=%s source=%s",
-                    target_instance.get("port"), token_budget.prompt_tokens,
-                    token_budget.required_context, context_limit,
-                    token_budget.source,
-                )
-                return _context_too_large_response(
-                    token_budget.prompt_tokens,
-                    context_limit,
-                    token_budget.required_context,
-                )
-
     headers = dict(request.headers)
     headers.pop("host", None)
     # O corpo pode ter sido re-serializado (alias/forward_model); o
@@ -4205,6 +4803,11 @@ async def openai_proxy(
                 ).payload(),
                 status_code=502,
             )
+        affinity_key, _ = proxy_router.extract_affinity(
+            headers, data or {}, request.client.host if request.client else "",
+            request.headers.get("user-agent", ""),
+        )
+        generic_account.add_session_header(headers, affinity_key)
         if generic_account.api_type == "anthropic":
             if generic_account.api_key:
                 headers["x-api-key"] = generic_account.api_key
@@ -4267,6 +4870,8 @@ async def openai_proxy(
                         guarded_stream = guard_sse_stream(
                             byte_iter or response.aiter_bytes()
                         )
+                        if opencode_custom_names:
+                            guarded_stream = restore_custom_tool_stream(guarded_stream, opencode_custom_names)
                         if client_facing_model:
                             out_stream = rewrite_sse_stream(
                                 guarded_stream, client_facing_model
@@ -4316,6 +4921,8 @@ async def openai_proxy(
                 stream=False,
             )
             content = resp.content
+            if opencode_custom_names:
+                content = restore_custom_tool_response(content, opencode_custom_names)
             if client_facing_model and target_instance.get("backend_type") != "platform":
                 content, _ = rewrite_json_model(content, client_facing_model)
             if safeguards_envelope:
@@ -4476,12 +5083,20 @@ async def proxy_status(authenticated: bool = Depends(require_auth)):
         raise HTTPException(status_code=401)
     settings = config_manager.get_smart_proxy_settings()
     backends = proxy_router.backends_snapshot()
+    opencode_ids = {f"platform:generic-openai:{a.id}" for a in generic_openai_manager.get_accounts() if a.is_opencode_go}
+    for backend in backends:
+        backend_id = backend.get("config_backend_id") or backend.get("backend_id")
+        if backend_id in opencode_ids:
+            backend["quota_key"] = backend_id
     primary = next((b for b in backends if b["role"] == "primary"), None)
     sessions = await proxy_router.sessions()
     # Snapshot em memoria (headers de rate-limit + ultimo /oauth/usage).
     # O painel aplica a cada poll (~3s) sem bater de novo na Anthropic.
     try:
-        quotas = platform_quota_service.cached_snapshot()
+        quotas = {
+            provider: _quota_for_api(quota)
+            for provider, quota in platform_quota_service.cached_snapshot().items()
+        }
     except Exception:
         quotas = {}
     return {
@@ -5162,32 +5777,121 @@ def _build_html(
     cliproxy_auth_modal = """
         <div id="cliproxy-auth-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-3 sm:p-4 overflow-y-auto" role="dialog" aria-modal="true">
             <div class="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onclick="closeCliproxyAuthModal()"></div>
-            <div class="relative glass w-full max-w-xl max-h-[min(90vh,720px)] flex flex-col rounded-2xl sm:rounded-3xl border border-amber-500/30 shadow-2xl overflow-hidden my-auto">
-                <div class="shrink-0 p-4 sm:p-6 border-b border-slate-800/60 bg-slate-900/40">
-                    <h2 id="cliproxy-auth-title" class="text-base sm:text-lg font-bold text-white">Autenticar plataforma</h2>
-                    <p id="cliproxy-auth-subtitle" class="text-xs text-slate-500 mt-1">Conecte a conta do provedor ao CLIProxyAPI</p>
-                </div>
-                <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-4 sm:p-6 space-y-3">
-                    <div id="cliproxy-auth-status" class="text-sm text-slate-300">Preparando autenticacao...</div>
-                    <div id="cliproxy-auth-device" class="hidden rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 sm:p-4">
-                        <p class="text-ui-label font-black uppercase tracking-widest text-amber-300">Codigo do dispositivo</p>
-                        <p id="cliproxy-auth-device-code" class="mt-2 text-xl sm:text-2xl font-mono font-bold text-white tracking-widest break-all"></p>
-                        <a id="cliproxy-auth-device-url" href="#" target="_blank" rel="noopener noreferrer" class="mt-3 inline-flex text-xs sm:text-sm text-amber-300 hover:text-amber-200 underline break-all"></a>
+            <div class="relative glass w-full max-w-2xl sm:max-w-3xl max-h-[min(94vh,860px)] flex flex-col rounded-2xl sm:rounded-3xl border border-amber-500/30 shadow-2xl overflow-hidden my-auto">
+                <div class="shrink-0 p-4 sm:p-5 border-b border-slate-800/60 bg-slate-900/40 flex items-center justify-between">
+                    <div>
+                        <h2 id="cliproxy-auth-title" class="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                            <i class="fas fa-key text-amber-400"></i> Autenticar plataforma
+                        </h2>
+                        <p id="cliproxy-auth-subtitle" class="text-xs text-slate-500 mt-0.5">Autenticação 100% interna no AutoManager</p>
                     </div>
-                    <div id="cliproxy-auth-oauth" class="hidden rounded-xl border border-blue-500/30 bg-blue-500/5 p-3 sm:p-4 space-y-2 sm:space-y-3">
-                        <p class="text-ui-label font-black uppercase tracking-widest text-blue-300">1. Abra o link de login</p>
-                        <a id="cliproxy-auth-oauth-url" href="#" target="_blank" rel="noopener noreferrer" class="inline-flex text-xs sm:text-sm text-blue-300 hover:text-blue-200 underline break-all line-clamp-4"></a>
-                        <pre id="cliproxy-auth-instructions" class="max-h-28 overflow-y-auto custom-scroll text-[11px] sm:text-xs text-slate-400 whitespace-pre-wrap font-mono"></pre>
-                        <div id="cliproxy-auth-callback-box" class="hidden space-y-2 pt-2 border-t border-blue-500/20">
-                            <p class="text-ui-label font-black uppercase tracking-widest text-blue-300">2. Cole a URL de callback</p>
-                            <p class="text-[11px] sm:text-xs text-slate-400">Depois do login, copie a URL completa que comeca com <code class="text-slate-300">http://localhost:1455/auth/callback</code>.</p>
-                            <input type="url" id="cliproxy-auth-callback-input" placeholder="http://localhost:1455/auth/callback?code=..." class="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-slate-200 outline-none focus:ring-2 focus:ring-blue-500/40">
-                            <button type="button" id="cliproxy-auth-callback-btn" onclick="submitCliproxyAuthCallback()" class="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-black rounded-xl uppercase">Enviar callback</button>
+                    <div class="flex items-center gap-1.5">
+                        <button type="button" id="cliproxy-tab-interactive-btn" onclick="toggleCliproxyManualImport(false)" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30 transition-all">
+                            <i class="fas fa-desktop mr-1"></i> Interativo
+                        </button>
+                        <button type="button" id="cliproxy-tab-import-btn" onclick="toggleCliproxyManualImport(true)" class="px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 transition-all">
+                            <i class="fas fa-file-code mr-1"></i> Importar JSON
+                        </button>
+                    </div>
+                </div>
+                <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-4 sm:p-6 space-y-4">
+                    <!-- Contas Conectadas -->
+                    <div id="cliproxy-auth-accounts-container" class="space-y-2 hidden">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Contas Conectadas</span>
                         </div>
+                        <div id="cliproxy-auth-accounts-list" class="space-y-2"></div>
                     </div>
-                    <pre id="cliproxy-auth-log" class="hidden max-h-24 overflow-y-auto custom-scroll text-[11px] text-slate-500 whitespace-pre-wrap font-mono"></pre>
+
+                    <div id="cliproxy-auth-start-btn-container" class="hidden text-center pt-1">
+                        <button type="button" onclick="startNewCliproxyLogin()" class="px-4 py-2 rounded-lg border border-dashed border-amber-500/40 text-amber-400 hover:bg-amber-500/10 text-xs font-bold uppercase tracking-wider transition-colors w-full">
+                            <i class="fas fa-plus mr-1"></i> Conectar Outra Conta
+                        </button>
+                    </div>
+
+                    <!-- Fluxo de Login Ativo (Interno) -->
+                    <div id="cliproxy-auth-flow-container" class="space-y-3">
+                        <div id="cliproxy-auth-status" class="text-sm font-medium text-slate-300 flex items-center gap-2">
+                            <i class="fas fa-circle-notch fa-spin text-amber-400 text-xs"></i> Preparando autenticação interna...
+                        </div>
+
+                        <!-- Dispositivo (Codex / GitHub Device Flow) -->
+                        <div id="cliproxy-auth-device" class="hidden rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 sm:p-5 space-y-4">
+                            <div class="flex items-center justify-between flex-wrap gap-2">
+                                <div>
+                                    <p class="text-ui-label font-black uppercase tracking-widest text-amber-300">Código de Verificação</p>
+                                    <p class="text-[11px] text-slate-400">Cole este código na página de login da plataforma:</p>
+                                </div>
+                                <button type="button" onclick="copyCliproxyDeviceCode()" class="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 active:scale-95 shadow-sm">
+                                    <i class="fas fa-copy"></i> Copiar Código
+                                </button>
+                            </div>
+                            <div class="p-4 bg-slate-900/90 rounded-xl border border-slate-800 text-center shadow-inner">
+                                <span id="cliproxy-auth-device-code" class="text-3xl sm:text-4xl font-mono font-black text-amber-400 tracking-[0.25em] select-all"></span>
+                            </div>
+                            <div class="space-y-2 pt-1">
+                                <button type="button" onclick="openCliproxyAuthWindow()" class="w-full py-3 px-4 rounded-xl font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 flex items-center justify-center gap-2 text-sm shadow-lg shadow-amber-500/20 active:scale-98 transition-all cursor-pointer">
+                                    <i class="fas fa-external-link-alt"></i> Abrir Tela de Login
+                                </button>
+                                <div class="text-center">
+                                    <a id="cliproxy-auth-device-url" href="#" target="_blank" class="text-xs text-slate-400 hover:text-amber-400 underline break-all inline-block"></a>
+                                </div>
+                            </div>
+                            <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-center text-xs text-amber-300/90 flex items-center justify-center gap-2">
+                                <i class="fas fa-circle-notch fa-spin text-amber-400 text-xs"></i> O AutoManager detectará a confirmação automaticamente.
+                            </div>
+                            <iframe id="cliproxy-auth-device-iframe" class="hidden" src="about:blank"></iframe>
+                        </div>
+
+                        <!-- OAuth Interno (Claude, Antigravity, Cursor) -->
+                        <div id="cliproxy-auth-oauth" class="hidden rounded-xl border border-blue-500/30 bg-blue-500/5 p-4 sm:p-5 space-y-4">
+                            <div class="flex items-center justify-between flex-wrap gap-2">
+                                <p class="text-ui-label font-black uppercase tracking-widest text-blue-300 flex items-center gap-2">
+                                    <i class="fas fa-shield-alt"></i> Autorização da Plataforma
+                                </p>
+                                <button type="button" onclick="copyCliproxyAuthUrl()" class="px-2.5 py-1 bg-blue-500/20 hover:bg-blue-500/30 text-blue-300 border border-blue-500/30 rounded-lg text-xs font-medium transition-all flex items-center gap-1">
+                                    <i class="fas fa-copy text-[10px]"></i> Copiar Link
+                                </button>
+                            </div>
+                            <div class="space-y-2">
+                                <button type="button" onclick="openCliproxyAuthWindow()" class="w-full py-3 px-4 rounded-xl font-bold bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center gap-2 text-sm shadow-lg shadow-blue-500/20 active:scale-98 transition-all cursor-pointer">
+                                    <i class="fas fa-external-link-alt"></i> Abrir Autorização da Plataforma
+                                </button>
+                                <div class="text-center">
+                                    <a id="cliproxy-auth-oauth-url" href="#" target="_blank" class="text-xs text-slate-400 hover:text-blue-400 underline break-all inline-block"></a>
+                                </div>
+                            </div>
+                            <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-center text-xs text-blue-300 flex items-center justify-center gap-2">
+                                <i class="fas fa-circle-notch fa-spin text-blue-400 text-xs"></i> Aguardando autorização no navegador...
+                            </div>
+                            <pre id="cliproxy-auth-instructions" class="hidden max-h-24 overflow-y-auto custom-scroll text-[11px] text-slate-400 whitespace-pre-wrap font-mono p-3 bg-slate-900 rounded-xl border border-slate-800"></pre>
+                            <div id="cliproxy-auth-callback-box" class="space-y-2 pt-2 border-t border-blue-500/20">
+                                <p class="text-ui-label font-black uppercase tracking-widest text-blue-300">Conclusão Manual de Callback</p>
+                                <p class="text-[11px] sm:text-xs text-slate-400">Se o callback não for detectado automaticamente, cole a URL de callback abaixo:</p>
+                                <div class="flex gap-2">
+                                    <input type="url" id="cliproxy-auth-callback-input" placeholder="http://localhost:51121/oauth-callback?code=..." class="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-slate-200 outline-none focus:ring-2 focus:ring-blue-500/40">
+                                    <button type="button" id="cliproxy-auth-callback-btn" onclick="submitCliproxyAuthCallback()" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-black rounded-xl uppercase">Enviar</button>
+                                </div>
+                            </div>
+                            <iframe id="cliproxy-auth-oauth-iframe" class="hidden" src="about:blank"></iframe>
+                        </div>
+
+                        <pre id="cliproxy-auth-log" class="hidden max-h-24 overflow-y-auto custom-scroll text-[11px] text-slate-500 whitespace-pre-wrap font-mono"></pre>
+                    </div>
+
+                    <!-- Importação Manual de JSON -->
+                    <div id="cliproxy-auth-import-container" class="hidden space-y-3">
+                        <div class="p-3 bg-slate-900/80 rounded-xl border border-slate-700">
+                            <label class="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1">Conteúdo JSON da Credencial</label>
+                            <p class="text-[11px] text-slate-400 mb-2">Cole o JSON da credencial exportada (ex: claude-*.json, codex-*.json ou token do OAuth):</p>
+                            <textarea id="cliproxy-auth-import-json" rows="8" placeholder='{"access_token": "...", "refresh_token": "..."}' class="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-slate-200 font-mono outline-none focus:ring-2 focus:ring-amber-500/40 custom-scroll"></textarea>
+                        </div>
+                        <button type="button" onclick="submitCliproxyManualImport()" class="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-black rounded-xl uppercase tracking-wider transition-all">
+                            <i class="fas fa-file-import mr-1"></i> Salvar Credencial Internamente
+                        </button>
+                    </div>
                 </div>
-                <div class="shrink-0 p-4 sm:p-6 border-t border-slate-800/60 bg-slate-900/40 flex gap-3">
+                <div class="shrink-0 p-4 sm:p-5 border-t border-slate-800/60 bg-slate-900/40 flex gap-3">
                     <button type="button" onclick="closeCliproxyAuthModal()" class="flex-1 py-2.5 sm:py-3 bg-slate-800 hover:bg-slate-700 text-white text-xs font-black rounded-xl uppercase">Fechar</button>
                     <button type="button" id="cliproxy-auth-cancel-btn" onclick="cancelCliproxyAuth()" class="hidden flex-1 py-2.5 sm:py-3 bg-red-600/20 hover:bg-red-600/30 text-red-300 text-xs font-black rounded-xl uppercase">Cancelar</button>
                 </div>
@@ -5436,6 +6140,15 @@ def _build_html(
             grid-template-columns: 1fr 1fr;
             gap: 0.85rem;
             align-items: start;
+        }}
+        .quota-gauges:has(.quota-gauge[data-kind="monthly"]) {{
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 0.3rem;
+        }}
+        .quota-gauges:has(.quota-gauge[data-kind="monthly"]) .quota-gauge-ring {{
+            width: min(6.6rem, 100%);
+            aspect-ratio: 1;
+            height: auto;
         }}
         .quota-gauge {{
             display: flex;
@@ -6774,7 +7487,12 @@ async def _proxy_benchmark_targets(
     platform_configs = config_manager.get_platform_configs()
     targets: List[Dict[str, Any]] = []
     for instance in instances:
-        if instance.get("status") != "running" or instance.get("port") is None:
+        if (
+            instance.get("status") != "running"
+            or instance.get("port") is None
+            or instance.get("port") <= 0
+            or instance.get("provider") in ("generic-openai", "ollama-cloud")
+        ):
             continue
         backend_type = str(instance.get("backend_type") or "local")
         backend_id = proxy_router._backend_id(instance)

@@ -164,6 +164,8 @@ URL base: `http://<host>:8000`. A maioria dos endpoints exige **cookie de sessã
 | `POST` | `/stop` | Para o `llama-server` |
 | `POST` | `/platforms/{backend_id}/start` | Inicia uma integração de plataforma e o sidecar compartilhado |
 | `POST` | `/platforms/{backend_id}/stop` | Para uma integração; para o sidecar quando nenhuma plataforma fica ativa |
+| `GET` | `/platforms/limits` | Limites por plataforma, modelos disponíveis, limites de tokens e cotas; `?refresh=true` atualiza as cotas ao vivo |
+| `GET` | `/platforms/quota` | Cotas restantes de sessão e semana das plataformas |
 | `POST` | `/models/proxy` | Atualiza elegibilidade de proxy para `model_path` local ou `backend_id` de plataforma |
 | `POST` | `/proxy/config` | Atualiza o proxy inteligente, incluindo `primary_model_path` ou `primary_backend_id` |
 | `GET` | `/v1/models` | Lista OpenAI-compatible de servidores locais e sidecar de plataforma ativo |
@@ -176,6 +178,8 @@ URL base: `http://<host>:8000`. A maioria dos endpoints exige **cookie de sessã
 | `POST` | `/api/auth/change-password` | Altera senha admin |
 | `GET` | `/api/key` | Retorna ou cria chave API |
 | `POST` | `/api/key/renew` | Rotaciona chave API |
+
+Nas respostas de cotas, quando um provedor tem várias contas, são incluídas apenas as contas com saldo positivo em alguma janela. Uma janela zerada é omitida quando outra conta tem saldo nela; zeros são mantidos quando todas as contas estão zeradas nessa janela. `quota.reset_in_seconds` e o mesmo campo em cada conta informam os segundos até o reset de sessão, semana e mês (`null` quando indisponível).
 
 **Portas:** Manager `0.0.0.0:8000` · `llama-server` `0.0.0.0:8085`
 

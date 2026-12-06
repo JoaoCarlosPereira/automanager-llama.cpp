@@ -1,6 +1,8 @@
 import time
 from contextlib import asynccontextmanager
 import logging
+import hashlib
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -24,6 +26,16 @@ class GenericOpenAIAccount:
     rate_limited_until: Optional[float] = None
 
     @property
+    def is_opencode_go(self) -> bool:
+        url = urlsplit(self.base_url)
+        return url.hostname == "opencode.ai" and url.path.rstrip("/").startswith("/inference/go/")
+
+    def add_session_header(self, headers: dict, affinity_key: str) -> None:
+        if self.is_opencode_go and not any(k.lower() == "x-opencode-session" for k in headers):
+            digest = hashlib.sha256(str(affinity_key).encode("utf-8")).hexdigest()
+            headers["x-opencode-session"] = f"automanager-{digest}"
+
+    @property
     def completions_url(self) -> str:
         base = self.base_url.rstrip("/")
         if self.api_type == "anthropic":
@@ -34,6 +46,8 @@ class GenericOpenAIAccount:
 
     @property
     def models_url(self) -> str:
+        if self.is_opencode_go:
+            return "https://opencode.ai/inference/go/v1/models"
         base = self.base_url.rstrip("/")
         if self.api_type == "anthropic":
             if base.endswith("/v1"):
@@ -283,16 +297,31 @@ class GenericOpenAIAccountManager:
     async def refresh_catalog(self) -> None:
         accounts = self.get_accounts()
         self.catalog.clear_accounts_except({account.id for account in accounts})
+        now = time.time()
         for acc in accounts:
             # Cada refresh substitui o resultado anterior, inclusive quando o
             # upstream falha, para não expor modelos potencialmente obsoletos.
             self.catalog.clear_account_models(acc.id)
-            if acc.status not in ("available", "cooldown", "rate_limited"):
+            if acc.status == "error":
+                if acc.cooldown_until and acc.cooldown_until > now:
+                    continue
+            elif acc.status not in ("available", "cooldown", "rate_limited"):
                 continue
             provider = GenericOpenAIProvider(acc)
             try:
                 models = await provider.fetch_models()
                 self.catalog.update_account_models(acc.id, models)
+                if acc.status == "error" and models:
+                    acc.status = "available"
+                    acc.cooldown_until = None
+                    self._persist_runtime_state(acc)
+                elif acc.status == "error":
+                    acc.cooldown_until = now + 60
+                    self._persist_runtime_state(acc)
+            except Exception:
+                if acc.status == "error":
+                    acc.cooldown_until = now + 60
+                    self._persist_runtime_state(acc)
             finally:
                 await provider.close()
 

@@ -35,7 +35,7 @@ from context_optimizer import (
     derive_target_capabilities,
     resolve_model_limits,
 )
-from platform_manager import platform_provider_for_listing
+from platform_manager import platform_provider_for_listing, resolve_platform_listing_model
 from schemas import (
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_MAX_PARALLEL_REQUESTS,
@@ -89,6 +89,18 @@ class ProxyError(Exception):
                 "code": self.code,
             }
         }
+
+
+def _model_origin_provider(model: str) -> Optional[str]:
+    """Identify the native platform of a requested model."""
+    name = resolve_platform_listing_model(model or "").lower().split("/")[-1]
+    if name.startswith("claude-"):
+        return "claude"
+    if name.startswith(("gpt-", "codex-", "o1", "o3", "o4")):
+        return "codex"
+    if name.startswith(("gemini-", "antigravity-")):
+        return "antigravity"
+    return None
 
 
 @dataclass
@@ -877,6 +889,14 @@ class ProxyRouter:
                     if isinstance(total, (int, float)) and total > 0:
                         session.tokens_processed += int(total)
 
+    def reset_in_flight(self, key: Optional[str | int] = None) -> None:
+        """Zera o contador in_flight para um backend ou para todos."""
+        if key is None:
+            self._in_flight.clear()
+        else:
+            bid = self._resolve_flight_key(key)
+            self._in_flight[bid] = 0
+
     # ------------------------------------------------------------------
     # Backends / elegibilidade
     # ------------------------------------------------------------------
@@ -889,8 +909,13 @@ class ProxyRouter:
                     backend_id = self._backend_id(instance)
                     self._unavailable_until.pop(backend_id, None)
                     self._rate_limited_until.pop(backend_id, None)
+                    self._in_flight[backend_id] = 0
         else:
             self._disabled_ports.add(port)
+            for instance in self._routing_instances():
+                if instance.get("port") == port:
+                    backend_id = self._backend_id(instance)
+                    self._in_flight[backend_id] = 0
         logger.info(
             "[proxy] backend %s %s by admin", port,
             "enabled" if enabled else "disabled",
@@ -1132,6 +1157,12 @@ class ProxyRouter:
         Used by ``handle_http_error`` to avoid calling ``mark_backend_unavailable``
         directly (which would re-normalize and re-validate the backend_id).
         """
+        if backend_id.startswith("platform:generic-openai"):
+            logger.info(
+                "[proxy] skipping cooldown for generic-openai backend_id=%s reason=%s",
+                backend_id, reason,
+            )
+            return self._now()
         seconds = max(1.0, float(cooldown_seconds))
         async with self._lock:
             until = self._now() + timedelta(seconds=seconds)
@@ -1156,6 +1187,12 @@ class ProxyRouter:
         normalized = normalize_backend_id(backend_id)
         if not normalized:
             raise ValueError("backend_id obrigatorio")
+        if normalized.startswith("platform:generic-openai"):
+            logger.info(
+                "[proxy] skipping cooldown for generic-openai backend_id=%s reason=%s",
+                normalized, reason,
+            )
+            return self._now()
         seconds = max(1.0, float(cooldown_seconds))
         async with self._lock:
             until = self._now() + timedelta(seconds=seconds)
@@ -1178,6 +1215,12 @@ class ProxyRouter:
         normalized = normalize_backend_id(backend_id)
         if not normalized:
             raise ValueError("backend_id obrigatorio")
+        if normalized.startswith("platform:generic-openai"):
+            logger.info(
+                "[proxy] skipping rate limit cooldown for generic-openai backend_id=%s",
+                normalized,
+            )
+            return self._now()
         seconds = max(1.0, float(retry_after))
         async with self._lock:
             until = self._now() + timedelta(seconds=seconds)
@@ -1404,9 +1447,11 @@ class ProxyRouter:
         is_primary: bool = True,
     ) -> str:
         if self._backend_type(instance) == "platform":
-            # Secundária: o modelo pedido pertence ao principal e não vale para
-            # esta plataforma; encaminha para o modelo padrão configurado.
-            if not is_primary:
+            inst_provider = str(instance.get("provider") or "").strip().lower()
+            origin_provider = (_model_origin_provider(external_model) or "").strip().lower()
+            # Secundária ou plataforma com provedor diferente do modelo solicitado:
+            # encaminha para o modelo padrão configurado para a plataforma.
+            if not is_primary or (inst_provider and origin_provider and inst_provider != origin_provider):
                 default = self._platform_default_model(instance)
                 if default:
                     return default
@@ -1470,11 +1515,40 @@ class ProxyRouter:
         return min(matches, key=lambda i: i["port"])
 
     def _find_requested_primary(
-        self, instances: List[Dict[str, Any]], requested_model: str
+        self, instances: List[Dict[str, Any]], requested_model: str,
+        alias_target: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Resolve o principal dinamico indicado pelo campo ``model``."""
         if not requested_model:
             return None
+        if alias_target:
+            if self._requested_primary_resolver is not None:
+                resolved = self._requested_primary_resolver(instances, requested_model)
+                if resolved is not None:
+                    return resolved
+            provider = platform_provider_for_listing(requested_model)
+            matches = [instance for instance in instances if (
+                instance.get("model") == requested_model
+                or instance.get("model_path") == requested_model
+                or (provider and instance.get("provider") == provider)
+            )]
+            if matches:
+                return min(matches, key=lambda instance: instance["port"])
+        origin = _model_origin_provider(requested_model)
+        if origin:
+            native = [instance for instance in instances
+                      if self._backend_type(instance) == "platform"
+                      and instance.get("provider") == origin
+                      and self._backend_available(instance)
+                      and self._backend_flags(self._config.get_config(), instance)[0]]
+            if native:
+                return min(native, key=lambda instance: instance["port"])
+            alternatives = [instance for instance in instances
+                            if self._backend_type(instance) == "platform"
+                            and self._backend_available(instance)
+                            and self._backend_flags(self._config.get_config(), instance)[0]]
+            if alternatives:
+                return min(alternatives, key=lambda instance: instance["port"])
         if self._requested_primary_resolver is not None:
             resolved = self._requested_primary_resolver(instances, requested_model)
             if resolved is not None:
@@ -1629,11 +1703,25 @@ class ProxyRouter:
         external_model: str = "",
         configured_primary_backend_id: str = "",
         required_capabilities: Any = None,
+        allow_cross_provider: bool = False,
     ) -> List[Dict[str, Any]]:
         """Backends elegíveis para NOVA sessão (PRD F6)."""
         result = []
         all_instances = list(instances)
         requested_provider = platform_provider_for_listing(external_model)
+        native_available = not requested_provider or any(
+            self._backend_type(inst) == "platform"
+            and str(inst.get("provider") or "") == requested_provider
+            and self._backend_available(inst)
+            and not (
+                exclude_backend_ids
+                and (
+                    self._backend_id(inst) in exclude_backend_ids
+                    or self._config_backend_id(inst) in exclude_backend_ids
+                )
+            )
+            for inst in all_instances
+        )
         known_ids = {self._backend_id(inst) for inst in all_instances}
         all_instances.extend(
             inst for inst in self._ollama_cloud_candidates(
@@ -1651,6 +1739,17 @@ class ProxyRouter:
             ):
                 continue
             if exclude_ports and port in exclude_ports:
+                continue
+            if (
+                requested_provider
+                and native_available
+                and not allow_cross_provider
+                and self._backend_type(inst) == "platform"
+                and str(inst.get("provider") or "") != requested_provider
+            ):
+                # Provider-qualified models (including aliases registered to
+                # OpenCode Go) cannot be retried against another platform's
+                # sidecar merely because several providers share its port.
                 continue
             if not self._backend_available(inst):
                 continue
@@ -1963,6 +2062,7 @@ class ProxyRouter:
         required_context: Optional[int] = None,
         token_count_source: str = "estimated",
         required_capabilities: Any = None,
+        alias_target: bool = False,
     ) -> RoutePlan:
         """Planeja o roteamento de forma livre de efeitos colaterais.
 
@@ -1986,6 +2086,7 @@ class ProxyRouter:
                     required_context=required_context,
                     token_count_source=token_count_source,
                     required_capabilities=required_capabilities,
+                    alias_target=alias_target,
                 )
                 if decision is not None:
                     return RoutePlan(
@@ -2347,6 +2448,7 @@ class ProxyRouter:
         required_context: Optional[int] = None,
         token_count_source: str = "estimated",
         required_capabilities: Any = None,
+        alias_target: bool = False,
     ) -> Tuple[Optional[RouteDecision], Optional[str]]:
         """Uma tentativa de decisão sob o lock.
 
@@ -2369,7 +2471,9 @@ class ProxyRouter:
         instances = self._routing_instances()
         config = self._config.get_config()
         requested_model = str(body.get("model") or "")
-        requested_primary = self._find_requested_primary(instances, requested_model)
+        requested_primary = self._find_requested_primary(
+            instances, requested_model, alias_target=alias_target
+        )
         configured_primary = self._find_primary(instances, settings)
         required_capability_set = self._required_capability_set(
             required_capabilities, body
@@ -2634,6 +2738,8 @@ class ProxyRouter:
             primary_type = self._backend_type(primary)
             incompatible_session = (
                 (session_type == "platform" and primary_type != "platform")
+                or (session_type != "platform" and primary_type == "platform"
+                    and bool(_model_origin_provider(requested_model)))
                 or (
                     session_type == "platform"
                     and primary_type == "platform"
@@ -3065,7 +3171,7 @@ class ProxyRouter:
                 )
             return _commit(chosen, False, "least_busy", None), None
 
-        if tag == CURSOR_SUBAGENT_TAG:
+        if tag == CURSOR_SUBAGENT_TAG and not (alias_target or _model_origin_provider(requested_model)):
             # Cursor não envia um ID explícito para filhos, mas inclui um
             # marcador estável no prompt. Esses trabalhos delegados devem
             # consumir primeiro a capacidade local e preservar a plataforma
@@ -3151,6 +3257,8 @@ class ProxyRouter:
         if (
             self._backend_type(primary) == "platform"
             and not is_main
+            and not _model_origin_provider(requested_model)
+            and not alias_target
         ):
             local_candidates = [
                 candidate
@@ -3279,14 +3387,25 @@ class ProxyRouter:
                 max(0, int(required_context)),
                 ignore_capacity=True,
                 exclude_backend_ids=excluded or None,
+                external_model=session.external_model,
                 required_capabilities=required_capability_set,
+                allow_cross_provider=True,
             )
+            if _model_origin_provider(session.external_model):
+                platforms = [inst for inst in candidates
+                             if self._backend_type(inst) == "platform"]
+                if platforms:
+                    native = [inst for inst in platforms if inst.get("provider")
+                              == _model_origin_provider(session.external_model)]
+                    chosen = self._pick_for_dynamic_growth(
+                        native or platforms, config, primary_backend_id
+                    )
             if primary is not None and self._backend_type(primary) == "platform":
                 local_candidates = [
                     inst for inst in candidates
                     if self._backend_type(inst) != "platform"
                 ]
-                if local_candidates:
+                if chosen is None and local_candidates:
                     chosen = self._pick_for_dynamic_growth(
                         local_candidates, config, primary_backend_id,
                     )
@@ -3349,6 +3468,7 @@ class ProxyRouter:
                         external_model=session.external_model,
                         configured_primary_backend_id=primary_backend_id,
                         required_capabilities=required_capability_set,
+                        allow_cross_provider=True,
                     )
                     if capacity_agnostic:
                         raise ProxyError(

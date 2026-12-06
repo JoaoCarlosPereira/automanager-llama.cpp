@@ -742,3 +742,115 @@ def test_version_check_error_status(monkeypatch, authenticated_client):
     body = response.json()
     assert body["status"] == "error"
     assert body["error_message"] == "git fetch falhou"
+
+
+def test_delete_cliproxy_account_endpoint_success(monkeypatch, authenticated_client):
+    auth_manager_mock = MagicMock()
+    auth_manager_mock.remove_account.return_value = {
+        "provider": "claude",
+        "authenticated": False,
+        "accounts": [],
+    }
+    monkeypatch.setattr(llama_manager, "cliproxy_auth_manager", auth_manager_mock)
+    monkeypatch.setattr(llama_manager.platform_manager, "active_instances", lambda: [])
+    sidecar_restart_mock = MagicMock()
+    monkeypatch.setattr(llama_manager.cliproxy_sidecar, "stop", sidecar_restart_mock)
+
+    response = authenticated_client.delete(
+        "/cliproxy/auth/claude/accounts/claude-c30d9b7d-financeiroia%40sysmo.com.br.json"
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert "provider" in data
+    assert data["message"] == "Conta removida com sucesso"
+    auth_manager_mock.remove_account.assert_called_once_with(
+        "claude", "claude-c30d9b7d-financeiroia@sysmo.com.br.json"
+    )
+
+
+def test_delete_cliproxy_account_endpoint_unauthenticated(client):
+    response = client.delete("/cliproxy/auth/claude/accounts/claude-user.json")
+    assert response.status_code == 401
+
+
+def test_delete_cliproxy_account_endpoint_not_found(monkeypatch, authenticated_client):
+    auth_manager_mock = MagicMock()
+    auth_manager_mock.remove_account.side_effect = KeyError("Conta não encontrada")
+    monkeypatch.setattr(llama_manager, "cliproxy_auth_manager", auth_manager_mock)
+
+    response = authenticated_client.delete("/cliproxy/auth/claude/accounts/claude-missing.json")
+    assert response.status_code == 404
+
+
+def test_delete_cliproxy_account_endpoint_bad_request(monkeypatch, authenticated_client):
+    auth_manager_mock = MagicMock()
+    auth_manager_mock.remove_account.side_effect = ValueError("Nome de conta inválido")
+    monkeypatch.setattr(llama_manager, "cliproxy_auth_manager", auth_manager_mock)
+
+    response = authenticated_client.delete("/cliproxy/auth/claude/accounts/invalid")
+    assert response.status_code == 400
+
+
+def test_cliproxy_auth_proxy_view_endpoint(monkeypatch, authenticated_client):
+    auth_manager_mock = MagicMock()
+    auth_manager_mock.get_session.return_value = {
+        "id": "test-session",
+        "auth_url": "https://example.com/oauth",
+    }
+    monkeypatch.setattr(llama_manager, "cliproxy_auth_manager", auth_manager_mock)
+
+    class FakeHttpxResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+        text = "<html><head><title>Login</title></head><body>Login Form</body></html>"
+        url = "https://example.com/oauth"
+
+    class FakeHttpxClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def get(self, *args, **kwargs):
+            return FakeHttpxResponse()
+
+    monkeypatch.setattr("httpx.AsyncClient", lambda *args, **kwargs: FakeHttpxClient())
+
+    resp = authenticated_client.get("/cliproxy/auth/proxy-view?session_id=test-session")
+    assert resp.status_code == 200
+    assert "base href" in resp.text
+    assert resp.headers.get("X-Frame-Options") == "ALLOWALL"
+
+
+def test_oauth_callback_receiver_endpoint(monkeypatch, client):
+    active_mock = {
+        "id": "active-123",
+        "provider": "claude",
+        "parsed": {"auth_url": "https://claude.ai/oauth"},
+    }
+    auth_manager_mock = MagicMock()
+    auth_manager_mock.find_active_session.return_value = active_mock
+    monkeypatch.setattr(llama_manager, "cliproxy_auth_manager", auth_manager_mock)
+    monkeypatch.setattr("cliproxy_auth.CLIProxyAuthManager._forward_http_callback", MagicMock())
+
+    resp = client.get("/auth/callback?code=mockcode&state=mockstate")
+    assert resp.status_code == 200
+    assert "Autenticação concluída" in resp.text
+    auth_manager_mock.submit_callback.assert_called_once()
+
+
+def test_import_cliproxy_auth_endpoint(tmp_path, monkeypatch, authenticated_client):
+    import json
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir(parents=True)
+    monkeypatch.setattr("llama_manager.auth_dir_for", lambda: auth_dir)
+    monkeypatch.setattr(llama_manager.platform_manager, "active_instances", lambda: [])
+
+    payload = {
+        "json_data": json.dumps({"access_token": "token123", "email": "dev@test.com"}),
+    }
+    resp = authenticated_client.post("/cliproxy/auth/claude/import", json=payload)
+    assert resp.status_code == 200
+    assert (auth_dir / "claude-dev@test.com.json").is_file()
+
+

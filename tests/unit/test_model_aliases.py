@@ -342,3 +342,50 @@ def test_v1_models_by_id_returns_listing_entry(mock_get, mock_status, alias_cfg)
     assert response.status_code == 200
     assert response.json()["id"] == GEMINI_LISTING
     assert response.json()["owned_by"] == "llamacpp"
+
+
+def test_reject_removed_model_alias_raises_for_dead_alias(alias_cfg):
+    alias_cfg.set_model_alias("custom-defunct-alias", "/models/old.gguf")
+    alias_cfg.set_model_alias("custom-defunct-alias", None)
+    assert alias_cfg.is_removed_model_alias("custom-defunct-alias") is True
+
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc_info:
+        llama_manager._reject_removed_model_alias("custom-defunct-alias", instances=[PLATFORM_INST])
+    assert exc_info.value.status_code == 404
+    assert "custom-defunct-alias" in exc_info.value.detail
+
+
+def test_reject_removed_model_alias_does_not_reject_real_platform_model(alias_cfg):
+    # Simulate a real platform model (e.g. claude-sonnet-5-5) being in removed_model_aliases
+    alias_cfg.set_model_alias("claude-sonnet-5-5", "/models/test.gguf")
+    alias_cfg.set_model_alias("claude-sonnet-5-5", None)
+    assert alias_cfg.is_removed_model_alias("claude-sonnet-5-5") is True
+
+    claude_inst = {
+        "port": 8317,
+        "backend_type": "platform",
+        "model": "Claude Code",
+        "provider": "claude",
+    }
+    with patch("llama_manager._provider_catalog_ids") as mock_catalog:
+        mock_catalog.return_value = {"claude": {"claude-sonnet-5-5"}}
+        # Neither the bare platform model nor its listing ID should be rejected
+        llama_manager._reject_removed_model_alias("claude-sonnet-5-5", instances=[claude_inst])
+        listing_id = platform_model_listing_id("claude-sonnet-5-5", "claude")
+        llama_manager._reject_removed_model_alias(listing_id, instances=[claude_inst])
+
+
+def test_reject_removed_model_alias_does_not_reject_real_local_model(alias_cfg):
+    alias_cfg.set_model_alias("Qwen3.gguf", "/models/other.gguf")
+    alias_cfg.set_model_alias("Qwen3.gguf", None)
+    assert alias_cfg.is_removed_model_alias("Qwen3.gguf") is True
+
+    local_inst = {
+        "port": 8085,
+        "backend_type": "local",
+        "model": "Qwen3.gguf",
+        "model_path": "/models/Qwen3.gguf",
+    }
+    llama_manager._reject_removed_model_alias("Qwen3.gguf", instances=[local_inst])
+

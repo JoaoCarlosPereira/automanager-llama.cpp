@@ -27,6 +27,27 @@ def test_account_dataclass():
     assert acc.status == "available"
 
 
+def test_opencode_go_uses_separate_models_endpoint_and_stable_session():
+    acc = GenericOpenAIAccount(id="go", name="Go", base_url="https://opencode.ai/inference/go/openai/v1", api_key="key")
+    assert acc.models_url == "https://opencode.ai/inference/go/v1/models"
+    assert acc.completions_url == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    headers = {}
+    acc.add_session_header(headers, "sid:conversation")
+    same = {}
+    acc.add_session_header(same, "sid:conversation")
+    assert headers == same
+    other = {}
+    acc.add_session_header(other, "sid:another")
+    assert headers != other
+    existing = {"X-OpenCode-Session": "client-session"}
+    acc.add_session_header(existing, "sid:conversation")
+    assert existing == {"X-OpenCode-Session": "client-session"}
+    unrelated = GenericOpenAIAccount(id="x", name="x", base_url="https://opencode.ai.example/inference/go/openai/v1", api_key="key")
+    untouched = {}
+    unrelated.add_session_header(untouched, "sid:conversation")
+    assert untouched == {}
+
+
 def test_each_account_is_exposed_as_a_platform_backend(tmp_config_manager):
     catalog = GenericOpenAICatalog()
     account_manager = GenericOpenAIAccountManager(tmp_config_manager, catalog)

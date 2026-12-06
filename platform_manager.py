@@ -265,9 +265,10 @@ def _cursor_safe_slug(bare: str, provider: str) -> str:
 def _bare_platform_model_id(model_id: str) -> str:
     """ID real do sidecar, sem sufixos virtuais de listagem."""
     bare = str(model_id or "").strip()
-    if bare.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
-        bare = bare[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
-    if bare.endswith(PLATFORM_MODEL_LISTING_MARKER):
+    custom_suffix = f"{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
+    if bare.endswith(custom_suffix):
+        bare = bare[: -len(custom_suffix)]
+    elif bare.endswith(PLATFORM_MODEL_LISTING_MARKER):
         bare = bare[: -len(PLATFORM_MODEL_LISTING_MARKER)]
     return bare
 
@@ -279,6 +280,8 @@ def platform_model_listing_id(model_id: str, provider: str = "") -> str:
         return model_id
     if _needs_cursor_safe_name(bare):
         return f"{_cursor_safe_slug(bare, provider)}{PLATFORM_MODEL_LISTING_SUFFIX}"
+    if bare.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
+        return bare
     return f"{bare}{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
 
 
@@ -300,6 +303,14 @@ def register_platform_model_listings(bare_id: str, provider: str = "") -> str:
     register_platform_listing(primary, bare, provider)
     legacy = f"{bare}{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
     register_platform_listing(legacy, bare, provider)
+    if bare.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
+        stem = bare[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
+        register_platform_listing(stem, bare, provider)
+        register_platform_listing(
+            f"{stem}{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}",
+            bare,
+            provider,
+        )
     prov_slug = _provider_slug(provider)
     if prov_slug == "codex":
         opaque = primary[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
@@ -327,13 +338,14 @@ def is_platform_listing_id(
     if local_model_ids and model_name in local_model_ids:
         return False
     mapped = lookup_platform_bare_id(model_name)
-    if mapped and mapped != model_name:
-        return True
-    if model_name.endswith(f"{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"):
+    if mapped is not None:
+        return mapped != model_name
+    custom_suffix = f"{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
+    if model_name.endswith(custom_suffix):
         return True
     if model_name.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
-        bare = model_name[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
-        return bool(bare) and bare not in (local_model_ids or set())
+        if platform_listing_provider_prefix(model_name):
+            return True
     return False
 
 
@@ -440,7 +452,16 @@ def resolve_platform_listing_model(
         return mapped
     custom_suffix = f"{PLATFORM_MODEL_LISTING_MARKER}{PLATFORM_MODEL_LISTING_SUFFIX}"
     if model_name.endswith(custom_suffix):
-        return model_name[: -len(custom_suffix)]
+        candidate = model_name[: -len(custom_suffix)]
+        mapped_candidate = lookup_platform_bare_id(candidate)
+        if mapped_candidate:
+            return mapped_candidate
+        mapped_gguf = lookup_platform_bare_id(
+            f"{candidate}{PLATFORM_MODEL_LISTING_SUFFIX}"
+        )
+        if mapped_gguf:
+            return mapped_gguf
+        return candidate
     if model_name.endswith(PLATFORM_MODEL_LISTING_SUFFIX):
         slug = model_name[: -len(PLATFORM_MODEL_LISTING_SUFFIX)]
         if slug.startswith("openai-"):
@@ -686,6 +707,8 @@ class CLIProxySidecarManager:
         health_timeout: float = 30.0,
     ) -> None:
         self._platform_manager = platform_manager
+        if hasattr(platform_manager, "register_sidecar_manager"):
+            platform_manager.register_sidecar_manager(self)
         self._log_manager = log_manager
         self._runtime_dir = Path(runtime_dir or Path(INSTALL_ROOT) / "data" / "cliproxy")
         self._port_start = port_start
@@ -746,6 +769,8 @@ class CLIProxySidecarManager:
                 self._log_manager.start_streaming(port, proc, cmd=cmd)
 
             self._last_error = None
+            if hasattr(self._platform_manager, "update_sidecar_port"):
+                self._platform_manager.update_sidecar_port(port)
             return self.status()
 
     def stop(self) -> dict:
@@ -821,6 +846,8 @@ class CLIProxySidecarManager:
                 pass
         self._port = None
         self._start_time = None
+        if hasattr(self._platform_manager, "update_sidecar_port"):
+            self._platform_manager.update_sidecar_port(None)
 
     @staticmethod
     def _is_port_available(port: int) -> bool:
@@ -886,6 +913,16 @@ class PlatformIntegrationManager:
 
         self._runtime: Dict[str, dict] = {}
         self._runtime_lock = threading.Lock()
+        self._sidecar_manager: Optional[Any] = None
+
+    def register_sidecar_manager(self, sidecar_manager: Any) -> None:
+        self._sidecar_manager = sidecar_manager
+
+    def update_sidecar_port(self, port: Optional[int]) -> None:
+        with self._runtime_lock:
+            for backend_id, rt in self._runtime.items():
+                if rt.get("active") and not self._is_non_cli_backend(backend_id):
+                    rt["sidecar_port"] = port
 
     @property
     def cliproxy_detection(self) -> ExecutableDetection:
@@ -951,10 +988,15 @@ class PlatformIntegrationManager:
             runtime = dict(self._runtime.get(backend_id, {}))
 
         # Build runtime state merging non-CLI accounts list
+        is_non_cli = self._is_non_cli_backend(backend_id)
+        sidecar_port = runtime.get("sidecar_port")
+        if not is_non_cli and self._sidecar_manager is not None:
+            if self._sidecar_manager.is_running() and self._sidecar_manager.port:
+                sidecar_port = self._sidecar_manager.port
         base = {
             **item,
             "active": bool(runtime.get("active")),
-            "sidecar_port": runtime.get("sidecar_port"),
+            "sidecar_port": sidecar_port,
             "start_time": runtime.get("start_time"),
             "last_error": runtime.get("last_error"),
             "status": runtime.get("status") or item.get("status"),

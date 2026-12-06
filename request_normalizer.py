@@ -78,6 +78,34 @@ def normalize_custom_tools_for_local(
     return normalized_payload, conversions
 
 
+def normalize_opencode_go_payload(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Adapt Cursor's custom tools and empty assistant content for Go."""
+    normalized, conversions = normalize_custom_tools_for_local(payload)
+    messages = normalized.get("messages")
+    if isinstance(messages, list):
+        fixed = []
+        changed = False
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "assistant" and message.get("content") == []:
+                message = {**message, "content": None}
+                changed = True
+            if isinstance(message, dict) and isinstance(message.get("tool_calls"), list):
+                calls = []
+                for call in message["tool_calls"]:
+                    if isinstance(call, dict) and call.get("type") == "custom" and isinstance(call.get("custom"), dict):
+                        custom = call["custom"]
+                        call = {**call, "type": "function", "function": {"name": custom.get("name"), "arguments": json.dumps({"input": custom.get("input", "")}, ensure_ascii=False)}}
+                        call.pop("custom", None)
+                        changed = True
+                    calls.append(call)
+                message = {**message, "tool_calls": calls}
+            fixed.append(message)
+        if changed:
+            normalized = {**normalized, "messages": fixed}
+            conversions += 1
+    return normalized, conversions
+
+
 def _normalized_arguments(value: Any) -> tuple[str, bool]:
     """Return llama.cpp-compatible JSON arguments and whether they changed."""
     if isinstance(value, str):
@@ -160,3 +188,76 @@ def normalize_tool_call_arguments(
             repairs += 1
 
     return normalized_payload, repairs
+
+
+def custom_tool_names(payload: Dict[str, Any]) -> set[str]:
+    return {t['name'] for t in payload.get('tools', []) if isinstance(t, dict) and t.get('type') == 'custom' and isinstance(t.get('name'), str)}
+
+
+def restore_custom_tool_call(call: Dict[str, Any], names: set[str]) -> Dict[str, Any]:
+    function = call.get('function') or {}
+    if call.get('type') != 'function' or function.get('name') not in names:
+        return call
+    try:
+        arguments = json.loads(function.get('arguments') or '{}')
+        raw = arguments['input']
+        if not isinstance(raw, str):
+            return call
+    except (ValueError, TypeError, KeyError):
+        return call
+    result = {k: v for k, v in call.items() if k not in ('function', 'type')}
+    result.update(type='custom', custom={'name': function['name'], 'input': raw})
+    return result
+
+
+def restore_custom_tool_response(content: bytes, names: set[str]) -> bytes:
+    if not names:
+        return content
+    try:
+        data = json.loads(content)
+        for choice in data.get('choices', []):
+            message = choice.get('message') or {}
+            if isinstance(message.get('tool_calls'), list):
+                message['tool_calls'] = [restore_custom_tool_call(c, names) for c in message['tool_calls']]
+        return json.dumps(data, ensure_ascii=False).encode('utf-8')
+    except (ValueError, TypeError, AttributeError):
+        return content
+
+
+async def restore_custom_tool_stream(source, names: set[str]):
+    """Buffer tool-call deltas until complete; pass text and metadata through."""
+    buffer = b''
+    pending = {}
+    async for chunk in source:
+        buffer += chunk
+        while b'\n' in buffer:
+            line, buffer = buffer.split(b'\n', 1)
+            suffix = b'\n'
+            if not line.startswith(b'data:') or line.strip() == b'data: [DONE]':
+                yield line + suffix
+                continue
+            try:
+                event = json.loads(line[5:].strip())
+                choices = event.get('choices', [])
+                for choice in choices:
+                    ci = choice.get('index', 0)
+                    delta = choice.get('delta') or {}
+                    calls = delta.pop('tool_calls', None)
+                    if calls:
+                        for call in calls:
+                            key = (ci, call.get('index', 0))
+                            item = pending.setdefault(key, {'index': key[1], 'type': 'function', 'function': {'name': '', 'arguments': ''}})
+                            if call.get('id'): item['id'] = call['id']
+                            fn = call.get('function') or {}
+                            for field in ('name', 'arguments'):
+                                item['function'][field] += fn.get(field) or ''
+                    if choice.get('finish_reason') and any(k[0] == ci for k in pending):
+                        assembled = [restore_custom_tool_call(pending.pop(k), names) for k in sorted(list(pending)) if k[0] == ci]
+                        tool_event = dict(event)
+                        tool_event['choices'] = [{'index': ci, 'delta': {'tool_calls': assembled}, 'finish_reason': None}]
+                        yield b'data: ' + json.dumps(tool_event, ensure_ascii=False).encode('utf-8') + b'\n\n'
+                yield b'data: ' + json.dumps(event, ensure_ascii=False).encode('utf-8') + suffix
+            except (ValueError, TypeError, AttributeError):
+                yield line + suffix
+    if buffer:
+        yield buffer

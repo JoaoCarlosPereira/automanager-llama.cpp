@@ -68,8 +68,8 @@ def test_parse_antigravity_quota_prefers_gemini_group():
             {
                 "displayName": "CLAUDE AND GPT",
                 "buckets": [
-                    {"window": "weekly", "remainingFraction": 1.0},
-                    {"window": "5h", "remainingFraction": 1.0, "resetTime": "2026-10-21T08:00:00Z"},
+                    {"window": "weekly", "remainingFraction": 0.30},
+                    {"window": "5h", "remainingFraction": 0.20, "resetTime": "2026-10-21T08:00:00Z"},
                 ],
             },
         ]
@@ -244,6 +244,25 @@ def test_fetch_antigravity_cli_matches_auth_email(monkeypatch):
     # When email mismatches, returns None
     assert pq.fetch_antigravity_cli({"email": "other@example.com"}) is None
 
+    # When active CLI email is unknown (None) or auth has no email, must not reuse CLI
+    monkeypatch.setattr(pq, "_get_active_agy_email", lambda: None)
+    assert pq.fetch_antigravity_cli({"email": "user@example.com"}) is None
+    monkeypatch.setattr(pq, "_get_active_agy_email", lambda: "user@example.com")
+    assert pq.fetch_antigravity_cli({}) is None
+
+
+def test_extract_agy_token_email_supports_id_token_email_and_jwt():
+    assert pq._extract_agy_token_email(
+        {"auth_method": "oauth", "id_token_email": "User@Example.com", "token": {}}
+    ) == "user@example.com"
+    assert pq._extract_agy_token_email({"email": "Alt@Example.com"}) == "alt@example.com"
+
+    import base64
+    payload = base64.urlsafe_b64encode(b'{"email":"Jwt@Example.com"}').decode("ascii").rstrip("=")
+    jwt = f"hdr.{payload}.sig"
+    assert pq._extract_agy_token_email({"token": {"id_token": jwt}}) == "jwt@example.com"
+    assert pq._extract_agy_token_email({}) is None
+
 
 def test_merge_account_quotas_keeps_per_account_and_focuses_priority():
     merged = pq._merge_account_quotas(
@@ -278,7 +297,7 @@ def test_merge_account_quotas_keeps_per_account_and_focuses_priority():
     assert merged["account_details"][1]["weekly_remaining_pct"] == 15.0
 
 
-def test_merge_account_quotas_focuses_most_depleted_when_priority_ties():
+def test_merge_account_quotas_preserves_order_when_priority_ties():
     merged = pq._merge_account_quotas(
         "claude",
         [
@@ -298,8 +317,8 @@ def test_merge_account_quotas_focuses_most_depleted_when_priority_ties():
             },
         ],
     )
-    assert merged["focused_auth_index"] == "b"
-    assert merged["weekly_remaining_pct"] == 12.0
+    assert merged["focused_auth_index"] == "a"
+    assert merged["weekly_remaining_pct"] == 90.0
 
 
 def test_ensure_management_key_persists(tmp_path: Path):
@@ -857,4 +876,135 @@ def test_snapshot_single_flight_deduplication(tmp_path: Path):
         assert r["test"]["available"] is True
     # Single-flight deduplication must ensure only 1 real refresh occurred
     assert refresh_count == 1
+
+
+
+def test_opencode_go_quota_is_per_account_and_survives_refresh_failure(tmp_path):
+    import httpx
+    from platform_generic_openai import GenericOpenAIAccount
+
+    account = GenericOpenAIAccount('go1', 'Go', 'https://opencode.ai/inference/go/v1', 'secret')
+    other = GenericOpenAIAccount('other', 'Other', 'https://example.com/v1', 'other-secret')
+    calls = []
+    fail = [False]
+
+    def handler(request):
+        calls.append(request)
+        assert request.url == 'https://opencode.ai/zen/go/v1/usage'
+        assert request.headers['Authorization'] == 'Bearer secret'
+        if fail[0]:
+            return httpx.Response(429)
+        return httpx.Response(200, json={'usage': {
+            'rolling': {'status': 'ok', 'percent': 12, 'resetsAt': '2026-11-01T00:00:00Z'},
+            'weekly': {'status': 'rate-limited', 'percent': 80},
+            'monthly': {'status': 'ok', 'percent': 94},
+        }})
+
+    service = pq.PlatformQuotaService(
+        runtime_dir=tmp_path, generic_accounts_provider=lambda: [account, other],
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    key = 'platform:generic-openai:go1'
+    first = service.snapshot(force=True)
+    assert list(first) == [key]
+    assert first[key]['session_remaining_pct'] == 88
+    assert first[key]['weekly_remaining_pct'] == 0
+    assert first[key]['monthly_remaining_pct'] == 6
+    assert first[key]['session_reset_at'] == '2026-11-01T00:00:00Z'
+    fail[0] = True
+    second = service.snapshot(force=True)[key]
+    assert second['monthly_remaining_pct'] == 6
+    assert second['session_remaining_pct'] == 88
+    assert 'ultima cota' in second['account_details'][0]['error']
+    assert len(calls) == 2
+    assert 'secret' not in (tmp_path / 'quota_cache.json').read_text()
+
+
+def test_api_quota_uses_first_account_with_remaining_quota():
+    from llama_manager import _quota_for_api
+
+    rows = [
+        {"auth_index": "first", "priority": 10, "session_remaining_pct": 10, "weekly_remaining_pct": 30},
+        {"auth_index": "second", "priority": 1, "session_remaining_pct": 90, "weekly_remaining_pct": 80},
+    ]
+    assert _quota_for_api({"account_details": rows})["focused_auth_index"] == "first"
+    rows[0]["session_remaining_pct"] = 0
+    result = _quota_for_api({"account_details": rows})
+    assert result["focused_auth_index"] == "second"
+    assert result["session_remaining_pct"] == 90
+    assert result["account_details"][0]["session_remaining_pct"] == 0
+
+
+def test_parse_antigravity_available_models_quota_extracts_gemini_window():
+    from datetime import datetime, timedelta, timezone
+
+    future_weekly = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {
+        "models": {
+            "claude-opus-5-5": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": future_weekly}},
+            "gemini-4-hydrogen-sonar": {
+                "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                "quotaInfo": {"remainingFraction": 0.0482, "resetTime": future_weekly},
+            },
+        }
+    }
+    parsed = pq.parse_antigravity_available_models_quota(payload)
+    assert parsed is not None
+    assert parsed["focus_group"] == "gemini"
+    assert parsed["weekly_remaining_pct"] == 4.8
+    assert parsed["weekly_reset_at"] == future_weekly
+    assert parsed["session_remaining_pct"] is None
+
+    future_5h = (datetime.now(timezone.utc) + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    full_payload = {
+        "models": {
+            "gemini-3-flash": {
+                "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                "quotaInfo": {"remainingFraction": 1.0, "resetTime": future_5h},
+            },
+        }
+    }
+    full = pq.parse_antigravity_available_models_quota(full_payload)
+    assert full is not None
+    assert full["weekly_remaining_pct"] == 100.0
+    assert full["session_remaining_pct"] == 100.0
+
+
+def test_refresh_surfaces_error_for_unavailable_auth_error_account(tmp_path: Path):
+    service = pq.PlatformQuotaService(runtime_dir=tmp_path)
+    files = [
+        {
+            "auth_index": "cl_err",
+            "provider": "claude",
+            "email": "broken@sysmo.com.br",
+            "unavailable": True,
+            "disabled": False,
+            "status": "error",
+            "status_message": "invalid grant (retrying)",
+            "quota": {"signals": {}},
+            "cooldowns": [],
+        }
+    ]
+    service._base_url = lambda: "http://127.0.0.1:8317"
+    service._list_auth_files = lambda client, base: files
+
+    result = service._refresh()
+    assert "claude" in result
+    detail = result["claude"]["account_details"][0]
+    assert detail["error"] == "invalid grant (retrying)"
+    assert detail["available"] is False
+
+
+def test_js_module_versions_are_consistent_with_dashboard_version():
+    import re
+    from llama_manager import _DASHBOARD_JS_V
+
+    pattern = re.compile(r"\.js\?v=([0-9.]+)")
+    for path in sorted(Path("static/js").glob("*.js")):
+        content = path.read_text(encoding="utf-8")
+        versions = set(pattern.findall(content))
+        assert versions <= {_DASHBOARD_JS_V}, f"{path} has mismatched JS versions: {versions} != {_DASHBOARD_JS_V}"
+    proxy_js = Path("static/js/proxy.js").read_text(encoding="utf-8")
+    assert "preferredAuthIndex" in proxy_js
+    assert "Object.prototype.hasOwnProperty.call(focused, field)" in proxy_js
 

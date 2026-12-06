@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import threading
 import time
@@ -27,11 +28,11 @@ _PROVIDER_PREFIXES = {
 
 _LOGIN_COMMANDS = {
     "codex": {
-        "device": ("-codex-device-login",),
+        "device": ("-codex-device-login", "-no-browser"),
         "oauth": ("-codex-login", "-no-browser"),
     },
     "claude": {
-        "oauth": ("-claude-login", "-no-browser"),
+        "oauth": ("-claude-login", "-no-browser", "-oauth-callback-port", "3001"),
     },
     "antigravity": {
         "oauth": ("-antigravity-login", "-no-browser"),
@@ -69,6 +70,49 @@ def config_path_for(runtime_dir: Optional[Path] = None) -> Path:
     return base / "config.yaml"
 
 
+def deleted_accounts_path(runtime_dir: Optional[Path] = None) -> Path:
+    base = runtime_dir or Path(INSTALL_ROOT) / "data" / "cliproxy"
+    return base / "deleted_accounts.json"
+
+
+def _read_deleted_accounts(runtime_dir: Optional[Path] = None) -> set[str]:
+    path = deleted_accounts_path(runtime_dir)
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(x).strip().lower() for x in data if str(x).strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _add_deleted_account(name: str, runtime_dir: Optional[Path] = None) -> None:
+    path = deleted_accounts_path(runtime_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = _read_deleted_accounts(runtime_dir)
+        existing.add(name.strip().lower())
+        path.write_text(json.dumps(sorted(existing), indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _clear_deleted_account(name: str, runtime_dir: Optional[Path] = None) -> None:
+    path = deleted_accounts_path(runtime_dir)
+    if not path.is_file():
+        return
+    try:
+        existing = _read_deleted_accounts(runtime_dir)
+        target = name.strip().lower()
+        if target in existing:
+            existing.remove(target)
+            path.write_text(json.dumps(sorted(existing), indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def ensure_runtime_config(runtime_dir: Optional[Path] = None, port: int = 8317) -> Path:
     from platform_quota import ensure_management_key
 
@@ -96,33 +140,59 @@ def ensure_runtime_config(runtime_dir: Optional[Path] = None, port: int = 8317) 
     return config_path
 
 
+def _find_antigravity_cli_token() -> Optional[Path]:
+    for candidate in (
+        Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
+        Path("/root/.gemini/antigravity-cli/antigravity-oauth-token"),
+        Path("/home/orangepi/.gemini/antigravity-cli/antigravity-oauth-token"),
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def sync_antigravity_from_cli(
     runtime_dir: Optional[Path] = None,
     cli_token_path: Optional[Path] = None,
 ) -> Optional[Path]:
     """If Antigravity CLI token (~/.gemini/antigravity-cli/antigravity-oauth-token) exists,
     sync it into the cliproxy auth directory so CLIProxyAPI recognizes it."""
-    token_file = cli_token_path or (
-        Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-    )
-    if not token_file.is_file():
+    token_file = cli_token_path or _find_antigravity_cli_token()
+    if not token_file or not token_file.is_file():
         return None
     try:
         raw = json.loads(token_file.read_text(encoding="utf-8"))
         tok = raw.get("token") or {}
         id_token = raw.get("id_token") or ""
-        email = "user"
+        email = raw.get("id_token_email") or raw.get("email") or "user"
         if id_token and "." in id_token:
             parts = id_token.split(".")
             if len(parts) >= 2:
-                payload = parts[1]
-                payload += "=" * (-len(payload) % 4)
-                jwt_payload = json.loads(base64.urlsafe_b64decode(payload.encode("utf-8")))
-                email = jwt_payload.get("email") or email
+                try:
+                    payload_part = parts[1]
+                    payload_part += "=" * (-len(payload_part) % 4)
+                    jwt_payload = json.loads(base64.urlsafe_b64decode(payload_part.encode("utf-8")))
+                    email = jwt_payload.get("email") or email
+                except Exception:
+                    pass
 
         dest_dir = auth_dir_for(runtime_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_file = dest_dir / f"antigravity-{email}.json"
+
+        deleted = _read_deleted_accounts(runtime_dir)
+        if dest_file.name.lower() in deleted or str(email).lower() in deleted:
+            return None
+
+        # Remove orphan antigravity-user.json if it shares the same refresh token
+        legacy_file = dest_dir / "antigravity-user.json"
+        if legacy_file.is_file() and email != "user":
+            try:
+                legacy_data = json.loads(legacy_file.read_text(encoding="utf-8"))
+                if legacy_data.get("refresh_token") == tok.get("refresh_token"):
+                    legacy_file.unlink(missing_ok=True)
+            except Exception:
+                pass
 
         existing_payload = {}
         if dest_file.is_file():
@@ -279,6 +349,47 @@ def set_provider_account_order(
     return list_provider_auth_status(runtime_dir)[provider]
 
 
+def remove_provider_account(
+    provider: str,
+    account_name: str,
+    runtime_dir: Optional[Path] = None,
+) -> dict:
+    """Delete a provider auth file from the CLIProxy auth directory."""
+    provider = provider.strip().lower()
+    if provider not in _PROVIDER_PREFIXES:
+        raise ValueError(f"Unsupported provider: {provider}")
+
+    if not isinstance(account_name, str):
+        raise ValueError("Nome de conta inválido")
+    name = account_name.strip()
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        raise ValueError("Nome de conta inválido")
+
+    prefixes = _PROVIDER_PREFIXES[provider]
+    if not any(name.startswith(p) for p in prefixes):
+        raise ValueError(f"Nome de conta não pertence ao provedor {provider}")
+
+    directory = auth_dir_for(runtime_dir)
+    target_path = directory / name
+    if not target_path.is_file():
+        raise KeyError(f"Conta não encontrada: {name}")
+
+    if provider == "antigravity":
+        _add_deleted_account(name, runtime_dir)
+        clean_name = name
+        for prefix in prefixes:
+            if clean_name.startswith(prefix):
+                clean_name = clean_name[len(prefix):]
+                break
+        if clean_name.endswith(".json"):
+            clean_name = clean_name[:-5]
+        if clean_name:
+            _add_deleted_account(clean_name, runtime_dir)
+
+    target_path.unlink(missing_ok=True)
+    return list_provider_auth_status(runtime_dir)[provider]
+
+
 def parse_login_output(text: str) -> dict:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     payload: dict = {
@@ -319,6 +430,20 @@ def parse_login_output(text: str) -> dict:
                 cursor += 1
             if block:
                 payload["instructions"].extend(block)
+
+    if not payload["auth_url"]:
+        for line in lines:
+            if line.startswith("http://") or line.startswith("https://"):
+                if "localhost" not in line and "127.0.0.1" not in line:
+                    payload["auth_url"] = line.strip()
+                    break
+
+    if not payload["device_code"]:
+        for line in lines:
+            m = re.search(r"\b(?:code|código)[:\s]+([A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8})+)\b", line, re.IGNORECASE)
+            if m:
+                payload["device_code"] = m.group(1)
+                break
     return payload
 
 
@@ -346,6 +471,9 @@ class CLIProxyAuthManager:
     def set_account_order(self, provider: str, ordered_names: List[str]) -> dict:
         return set_provider_account_order(provider, ordered_names, self._runtime_dir)
 
+    def remove_account(self, provider: str, account_name: str) -> dict:
+        return remove_provider_account(provider, account_name, self._runtime_dir)
+
     def start_login(self, provider: str, method: Optional[str] = None) -> dict:
         provider = provider.strip().lower()
         if provider not in _PROVIDER_PREFIXES:
@@ -361,6 +489,18 @@ class CLIProxyAuthManager:
             raise ValueError(f"Unsupported login method for {provider}: {chosen}")
 
         config_path = ensure_runtime_config(self._runtime_dir)
+        # Cancel any previous active login session for this provider so its
+        # OAuth callback port (e.g. 3001 for Claude) is released cleanly.
+        with self._lock:
+            existing_ids = [
+                sid
+                for sid, s in self._sessions.items()
+                if s.get("provider") == provider
+                and s.get("status") in ("pending", "waiting", "waiting_callback")
+            ]
+        for existing_id in existing_ids:
+            self.cancel_session(existing_id)
+
         before_accounts = set(
             list_provider_auth_status(self._runtime_dir).get(provider, {}).get("accounts", [])
         )
@@ -407,6 +547,16 @@ class CLIProxyAuthManager:
             if session is None:
                 return None
             return self._public_view_locked(session)
+
+    def find_active_session(self, provider: Optional[str] = None) -> Optional[dict]:
+        with self._lock:
+            self._cleanup_sessions_locked()
+            for s in reversed(list(self._sessions.values())):
+                if provider and s.get("provider") != provider:
+                    continue
+                if s.get("status") in ("pending", "waiting", "waiting_callback"):
+                    return self._public_view_locked(s)
+            return None
 
     def cancel_session(self, session_id: str) -> Optional[dict]:
         with self._lock:
@@ -581,8 +731,11 @@ class CLIProxyAuthManager:
                 .get(current["provider"], {})
                 .get("accounts", [])
             )
-            if after_accounts - set(current.get("before_accounts") or set()):
+            new_accounts = after_accounts - set(current.get("before_accounts") or set())
+            if new_accounts:
                 current["status"] = "completed"
+                for acc_name in new_accounts:
+                    _clear_deleted_account(acc_name, self._runtime_dir)
             elif current["status"] == "cancelled":
                 pass
             elif return_code == 0:

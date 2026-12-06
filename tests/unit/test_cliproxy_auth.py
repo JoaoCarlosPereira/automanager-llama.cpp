@@ -9,6 +9,7 @@ from cliproxy_auth import (
     ensure_runtime_config,
     list_provider_auth_status,
     parse_login_output,
+    remove_provider_account,
     set_provider_account_order,
     sync_antigravity_from_cli,
 )
@@ -295,6 +296,42 @@ def test_sync_antigravity_from_cli_success(tmp_path):
     assert kept["access_token"] == "ya29.fake-token"
 
 
+def test_sync_antigravity_from_cli_with_id_token_email_and_cleans_legacy_user(tmp_path):
+    token_file = tmp_path / "cli_token_email"
+    token_file.write_text(
+        json.dumps({
+            "token": {
+                "access_token": "ya29.email-token",
+                "refresh_token": "1//shared-refresh-token",
+                "token_type": "Bearer",
+                "expiry": "2026-11-04T02:00:00Z",
+            },
+            "auth_method": "consumer",
+            "id_token_email": "realuser@gmail.com",
+        }),
+        encoding="utf-8",
+    )
+
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    legacy_file = auth_dir / "antigravity-user.json"
+    legacy_file.write_text(
+        json.dumps({
+            "type": "antigravity",
+            "refresh_token": "1//shared-refresh-token",
+            "email": "user",
+        }),
+        encoding="utf-8",
+    )
+
+    dest = sync_antigravity_from_cli(runtime_dir=tmp_path, cli_token_path=token_file)
+    assert dest is not None
+    assert dest.name == "antigravity-realuser@gmail.com.json"
+    assert dest.is_file()
+    assert not legacy_file.exists()
+
+
+
 def test_forward_http_callback(monkeypatch):
     import http.server
     import threading
@@ -326,4 +363,97 @@ def test_forward_http_callback(monkeypatch):
     assert len(received_path) == 1
     assert "code=testcode123" in received_path[0]
     assert "state=teststate456" in received_path[0]
+
+
+def test_remove_provider_account_success(tmp_path):
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir(parents=True)
+    f1 = auth_dir / "claude-user1@example.com.json"
+    f2 = auth_dir / "claude-user2@example.com.json"
+    f1.write_text(json.dumps({"priority": 1}), encoding="utf-8")
+    f2.write_text(json.dumps({"priority": 2}), encoding="utf-8")
+
+    status = remove_provider_account("claude", "claude-user1@example.com.json", runtime_dir=tmp_path)
+    assert not f1.exists()
+    assert f2.exists()
+    assert status["accounts"] == ["claude-user2@example.com.json"]
+
+
+def test_remove_provider_account_validation_and_errors(tmp_path):
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="Unsupported provider"):
+        remove_provider_account("unknown", "some.json", runtime_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="Nome de conta inválido"):
+        remove_provider_account("claude", "../etc/passwd", runtime_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="Nome de conta inválido"):
+        remove_provider_account("claude", ".hidden.json", runtime_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="não pertence ao provedor"):
+        remove_provider_account("claude", "codex-account.json", runtime_dir=tmp_path)
+
+    with pytest.raises(KeyError, match="Conta não encontrada"):
+        remove_provider_account("claude", "claude-nonexistent.json", runtime_dir=tmp_path)
+
+
+def test_remove_provider_account_antigravity_tombstone(tmp_path):
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir(parents=True)
+    f = auth_dir / "antigravity-user@example.com.json"
+    f.write_text(json.dumps({"priority": 1}), encoding="utf-8")
+
+    remove_provider_account("antigravity", "antigravity-user@example.com.json", runtime_dir=tmp_path)
+    assert not f.exists()
+
+    # Now verify sync_antigravity_from_cli will NOT recreate it
+    token_file = tmp_path / "antigravity-oauth-token"
+    token_file.write_text(
+        json.dumps({
+            "token": {"access_token": "a", "refresh_token": "r"},
+            "email": "user@example.com",
+        }),
+        encoding="utf-8",
+    )
+    dest = sync_antigravity_from_cli(runtime_dir=tmp_path, cli_token_path=token_file)
+    assert dest is None
+    assert not (auth_dir / "antigravity-user@example.com.json").exists()
+
+
+def test_manager_remove_account(tmp_path):
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir(parents=True)
+    f = auth_dir / "cursor-user@example.com.json"
+    f.write_text(json.dumps({"priority": 1}), encoding="utf-8")
+
+    manager = CLIProxyAuthManager(FakePlatformManager(), runtime_dir=tmp_path)
+    status = manager.remove_account("cursor", "cursor-user@example.com.json")
+    assert not f.exists()
+    assert status["accounts"] == []
+
+
+def test_find_active_session(tmp_path):
+    manager = CLIProxyAuthManager(FakePlatformManager(), runtime_dir=tmp_path)
+    session_id = "test-session-123"
+    with manager._lock:
+        manager._sessions[session_id] = {
+            "id": session_id,
+            "provider": "claude",
+            "status": "waiting",
+            "method": "oauth",
+            "created_at": time.time(),
+            "updated_at": time.time(),
+            "parsed": {"auth_url": "https://claude.ai/oauth"},
+        }
+    active = manager.find_active_session()
+    assert active is not None
+    assert active["id"] == session_id
+    assert active["provider"] == "claude"
+
+    assert manager.find_active_session("codex") is None
+    assert manager.find_active_session("claude")["id"] == session_id
+
+
 

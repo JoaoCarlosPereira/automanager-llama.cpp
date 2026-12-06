@@ -232,6 +232,11 @@ class CLIProxyAccountOrderRequest(BaseModel):
     accounts: list[str] = Field(..., min_length=1)
 
 
+class CLIProxyAuthImportRequest(BaseModel):
+    json_data: str = Field(..., min_length=2)
+    account_name: Optional[str] = None
+
+
 class ModelAliasRequest(BaseModel):
     """Alias externo (catálogo BYOK ou nome personalizado) -> modelo real no backend."""
     alias: str = Field(..., min_length=1)

@@ -17,6 +17,7 @@ from platform_manager import (
     platform_model_listing_entry,
     platform_model_listing_id,
     platform_provider_for_listing,
+    is_platform_listing_id,
     register_platform_model_listings,
     register_platform_bare_model,
     resolve_platform_listing_model,
@@ -242,6 +243,31 @@ class TestPlatformModelListing:
     def test_client_facing_model_preserves_virtual_listing_id(self):
         register_platform_model_listings("gemini-3.1-pro-low", "antigravity")
         assert platform_client_facing_model("antigravity-31prolow.gguf") == "antigravity-31prolow.gguf"
+
+    def test_platform_model_ending_in_gguf_preserves_extension(self):
+        m_gguf = "/media/Dados/docker/models/Qwen3.8/Qwen3.8-27B-UD-Q4_K_M.gguf"
+        listing = register_platform_model_listings(m_gguf, "generic-openai")
+        assert listing == m_gguf
+        assert resolve_platform_listing_model(m_gguf) == m_gguf
+        assert (
+            resolve_platform_listing_model(
+                "/media/Dados/docker/models/Qwen3.8/Qwen3.8-27B-UD-Q4_K_M-custom.gguf"
+            )
+            == m_gguf
+        )
+        assert (
+            resolve_platform_listing_model(
+                "/media/Dados/docker/models/Qwen3.8/Qwen3.8-27B-UD-Q4_K_M"
+            )
+            == m_gguf
+        )
+        assert is_platform_listing_id(m_gguf) is False
+        assert (
+            is_platform_listing_id(
+                "/media/Dados/docker/models/Qwen3.8/Qwen3.8-27B-UD-Q4_K_M-custom.gguf"
+            )
+            is True
+        )
 
 
 class TestDefaultExecutableResolver:
@@ -669,3 +695,40 @@ class TestPlatformRuntime:
         assert state["active"] is False
         assert state["status"] == "stopped"
         assert sidecar.stopped is True
+
+    def test_sidecar_port_change_updates_active_platforms(self, tmp_config_manager):
+        platform_manager = PlatformIntegrationManager(
+            tmp_config_manager,
+            executable_resolver=resolver_for({
+                "codex": "C:/Tools/Codex/codex.exe",
+                "CLIProxyAPI": "D:/bin/CLIProxyAPI.exe",
+            }),
+        )
+
+        class FakeSidecar:
+            def __init__(self):
+                self.port = 8318
+
+            def is_running(self):
+                return True
+
+            def ensure_running(self):
+                return {"status": "running", "port": self.port}
+
+        sidecar = FakeSidecar()
+        platform_manager.register_sidecar_manager(sidecar)
+        platform_manager.start_backend("platform:codex", sidecar)
+
+        instances = platform_manager.active_instances()
+        assert instances[0]["port"] == 8318
+
+        # Sidecar restarts and reallocates to port 8317
+        sidecar.port = 8317
+        platform_manager.update_sidecar_port(8317)
+
+        state = platform_manager.runtime_state("platform:codex")
+        assert state["sidecar_port"] == 8317
+
+        instances = platform_manager.active_instances()
+        assert instances[0]["port"] == 8317
+

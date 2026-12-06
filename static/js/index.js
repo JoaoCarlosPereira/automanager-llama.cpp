@@ -1,15 +1,15 @@
-import { state } from './state.js?v=4.2.54';
-import { handleLogin, handleLogout, changePassword, apiFetch, handleShutdown, handleUpdate } from './auth.js?v=4.2.54';
-import { cancelAutoBalance } from './gpu.js?v=4.2.54';
+import { state } from './state.js?v=4.2.59';
+import { handleLogin, handleLogout, changePassword, apiFetch, handleShutdown, handleUpdate } from './auth.js?v=4.2.59';
+import { cancelAutoBalance } from './gpu.js?v=4.2.59';
 import {
     syncContextSizeCustomVisibility,
     getContextSize, setContextSize, balanceWeights, updateTotal, resetToDefaults,
     hideAutoBalanceCapacityAlert, showMtpWarning, hideMtpWarning,
-} from './gpu.js?v=4.2.54';
+} from './gpu.js?v=4.2.59';
 import {
     stopDashboardPolling, startDashboardPolling, renewToken, copyApiToken, updateMetrics, updateStatus,
     updateDownloads, clearCompletedDownloads, cancelDownload, refreshApiToken,
-} from './metrics.js?v=4.2.54';
+} from './metrics.js?v=4.2.59';
 import {
     initDashboard, selectModel, selectModelFromEvent, selectPlatform, selectPlatformFromEvent,
     applyModelConfig, setDefaultModel,
@@ -17,14 +17,15 @@ import {
     saveModelsDir, openVisionImportModal, closeVisionImportModal, submitVisionImport,
     openMtpImportModal, closeMtpImportModal, submitMtpImport,
     onMmprojChange, onMtpModelChange, closeTab, startSmartCalibration,
-    startCliproxyAuth, manageOllamaCloudAuth, deleteOllamaCloudAccount, closeCliproxyAuthModal, cancelCliproxyAuth, submitCliproxyAuthCallback,
+    startCliproxyAuth, manageOllamaCloudAuth, deleteOllamaCloudAccount, deleteCliproxyAccount, refreshCliproxyModalAccounts, closeCliproxyAuthModal, cancelCliproxyAuth, submitCliproxyAuthCallback,
+    copyCliproxyDeviceCode, copyCliproxyAuthUrl, openCliproxyAuthWindow, toggleCliproxyManualImport, submitCliproxyManualImport,
     setPlatformAutoStart, setPlatformVisionEnabled, setLocalVisionEnabled,
-} from './models.js?v=4.2.54';
-import { checkForUpdates, dismissVersionModal } from './version.js?v=4.2.54';
+} from './models.js?v=4.2.59';
+import { checkForUpdates, dismissVersionModal } from './version.js?v=4.2.59';
 import {
     proxyToggleEnabled, setProxyPrimary, setProxyEligible, setProxyMaxParallel,
     updateProxyPanel, proxyDeleteSession, proxyClearAllSessions, proxyReassignSession,
-} from './proxy.js?v=4.2.54';
+} from './proxy.js?v=4.2.59';
 
 window.modelConfigs = window.modelConfigs || {};
 
@@ -48,9 +49,16 @@ win.stopPlatform = stopPlatform;
 win.startCliproxyAuth = startCliproxyAuth;
 win.manageOllamaCloudAuth = manageOllamaCloudAuth;
 win.deleteOllamaCloudAccount = deleteOllamaCloudAccount;
+win.deleteCliproxyAccount = deleteCliproxyAccount;
+win.refreshCliproxyModalAccounts = refreshCliproxyModalAccounts;
 win.closeCliproxyAuthModal = closeCliproxyAuthModal;
 win.cancelCliproxyAuth = cancelCliproxyAuth;
 win.submitCliproxyAuthCallback = submitCliproxyAuthCallback;
+win.copyCliproxyDeviceCode = copyCliproxyDeviceCode;
+win.copyCliproxyAuthUrl = copyCliproxyAuthUrl;
+win.openCliproxyAuthWindow = openCliproxyAuthWindow;
+win.toggleCliproxyManualImport = toggleCliproxyManualImport;
+win.submitCliproxyManualImport = submitCliproxyManualImport;
 win.renameModel = renameModel;
 win.configureLocalModelAlias = configureLocalModelAlias;
 win.deleteModel = deleteModel;

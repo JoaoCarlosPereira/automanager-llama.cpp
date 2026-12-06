@@ -166,6 +166,8 @@ Base URL: `http://<host>:8000`. Most endpoints require a valid **session cookie*
 | `POST` | `/stop` | Stop running `llama-server` |
 | `POST` | `/platforms/{backend_id}/start` | Start a platform integration and the shared sidecar |
 | `POST` | `/platforms/{backend_id}/stop` | Stop a platform integration; stops the sidecar when no platform remains active |
+| `GET` | `/platforms/limits` | Per-platform limits, available models, token limits, and quotas; `?refresh=true` refreshes quotas live |
+| `GET` | `/platforms/quota` | Remaining session and weekly quotas for platforms |
 | `POST` | `/models/proxy` | Update proxy eligibility for a local `model_path` or platform `backend_id` |
 | `POST` | `/proxy/config` | Update smart proxy settings, including `primary_model_path` or `primary_backend_id` |
 | `GET` | `/v1/models` | OpenAI-compatible model list from local servers and active platform sidecar |
@@ -178,6 +180,8 @@ Base URL: `http://<host>:8000`. Most endpoints require a valid **session cookie*
 | `POST` | `/api/auth/change-password` | Change admin password |
 | `GET` | `/api/key` | Return or create API key |
 | `POST` | `/api/key/renew` | Rotate API key |
+
+For quota responses, when a provider has multiple accounts, only accounts with a positive balance in at least one window are included. A zero window is omitted when another account has remaining quota for that window; zeros are kept when all accounts are exhausted for that window. `quota.reset_in_seconds` and the same field on each account report seconds until session, weekly, and monthly resets (`null` when unavailable).
 
 **Ports:** Manager `0.0.0.0:8000` · `llama-server` `0.0.0.0:8085`
 
