@@ -20,6 +20,7 @@ from llama_server_bin import (
 )
 from gpu_manager import reasoning_cli_args, mtp_cli_args
 from schemas import StartRequest, GPUWeight, DEFAULT_PARALLEL_SLOTS, DEFAULT_BATCH_SIZE, DEFAULT_MTP_DRAFT_TOKENS, DEFAULT_CACHE_TYPE, TURBOQUANT_DEFAULT_CACHE_K, TURBOQUANT_DEFAULT_CACHE_V
+from strata_backend import build_strata_launch, is_strata_model
 from paths import INSTALL_ROOT
 
 # Lazy import to avoid circular dependency with auto_balance
@@ -36,6 +37,7 @@ def _get_auto_balance_types():
     return _AutoBalanceProber, _AutoBalanceCancelled
 
 SERVER_PORT = 8085
+DEFAULT_CACHE_RAM_MIB = 24576
 
 
 def compute_server_ctx_size(context_size: int, parallel_slots: int) -> int:
@@ -101,6 +103,8 @@ class ProcessManager:
         self.log_manager = log_manager
         self.processes: Dict[int, subprocess.Popen] = {}
         self._requests: Dict[int, StartRequest] = {}
+        self._ready_ports: Dict[int, int] = {}
+        self._strata_names: Dict[int, str] = {}
         self._lock = threading.Lock()
         self._auto_balance_active = False
         self._auto_balance_cancel = False
@@ -120,6 +124,41 @@ class ProcessManager:
     @auto_balance_cancel_requested.setter
     def auto_balance_cancel_requested(self, value: bool) -> None:
         self._auto_balance_cancel = value
+
+    def resolve_optimal_llama_bin(
+        self,
+        requested_bin: Optional[str],
+        gpu_weights: List[GPUWeight],
+    ) -> str:
+        """Select the optimal llama-server binary based on active GPU architecture."""
+        p100_bin = "/home/joao/llama-cpp-multi-rebased/build/bin/llama-server"
+        rtx3090_bin = "/home/joao/llama-cpp-multi-rebased/build/bin/llama-server"
+
+        active = self.gpu_manager.active_gpus_with_weight(gpu_weights)
+        active_indices = [w.index for w in active]
+        has_p100 = any(idx in (0, 1) for idx in active_indices)
+        only_3090 = bool(active_indices and all(idx == 2 for idx in active_indices))
+
+        if requested_bin and os.path.isfile(requested_bin):
+            if "turboquant" in requested_bin:
+                return requested_bin
+            if has_p100 and "3090" in requested_bin:
+                logger.warning(
+                    "Binário RTX 3090 (sm_86) incompatível com Tesla P100 (sm_60). "
+                    "Usando automaticamente llama-cpp-p100-optimized."
+                )
+                if os.path.isfile(p100_bin):
+                    return p100_bin
+            if not requested_bin.endswith("llama.cpp/build/bin/llama-server"):
+                return requested_bin
+
+        if has_p100 and os.path.isfile(p100_bin):
+            return p100_bin
+
+        if only_3090 and os.path.isfile(rtx3090_bin):
+            return rtx3090_bin
+
+        return resolve_llama_server_bin()
 
     def _is_port_free(self, port: int) -> bool:
         """Check if a TCP port is free to bind."""
@@ -468,7 +507,7 @@ class ProcessManager:
         split_mode: str = "layer",
         parallel_slots: int = DEFAULT_PARALLEL_SLOTS,
         batch_size: int = DEFAULT_BATCH_SIZE,
-        ubatch_size: int = 512,
+        ubatch_size: int = 2048,
         cache_type_k: str = "f16",
         cache_type_v: str = "f16",
         numa_enabled: bool = False,
@@ -485,8 +524,9 @@ class ProcessManager:
         port: Optional[int] = None,
         llama_server_bin: Optional[str] = None,
         manual_gpu_override: bool = False,
+        backend: Optional[str] = None,
       ) -> dict:
-        """Start a llama-server instance."""
+        """Start a llama-server or Strata instance."""
         # Vision can be disabled independently of the remembered projector.
         # Keep the projector in config for a future re-enable, but never pass
         # it (or --mmproj-auto) to this process while disabled.
@@ -498,6 +538,19 @@ class ProcessManager:
             raise HTTPException(status_code=400, detail=err)
 
         visible = self.gpu_manager.get_visible_devices(gpu_weights)
+
+        if is_strata_model(model_path, backend=backend):
+            return self._start_strata(
+                model_path=model_path,
+                gpu_weights=gpu_weights,
+                visible=visible,
+                card_id=card_id,
+                context_size=context_size,
+                parallel_slots=parallel_slots,
+                cache_type_k=cache_type_k,
+                port=port,
+                manual_gpu_override=manual_gpu_override,
+            )
 
         # Build offload plan
         if not total_layers or total_layers <= 0:
@@ -529,7 +582,7 @@ class ProcessManager:
         n_gpu_layers = plan.n_gpu_layers
         main_gpu = self.gpu_manager.resolve_main_gpu_index(gpu_weights)
 
-        llama_bin = llama_server_bin or resolve_llama_server_bin()
+        llama_bin = self.resolve_optimal_llama_bin(llama_server_bin, gpu_weights)
         if llama_server_bin and not os.path.isfile(llama_server_bin):
             raise HTTPException(
                 status_code=400,
@@ -583,7 +636,9 @@ class ProcessManager:
             str(ubatch_size),
         ]
 
-        if supports_cli_flag("--mlock", llama_bin):
+        if supports_cli_flag("--load-mode", llama_bin):
+            cmd.extend(["--load-mode", "mlock"])
+        elif supports_cli_flag("--mlock", llama_bin):
             cmd.append("--mlock")
 
         if split:
@@ -620,6 +675,24 @@ class ProcessManager:
 
         if supports_cli_flag("--kv-unified", llama_bin):
             cmd.append("--kv-unified")
+
+        # Extend Qwen 3.6 beyond its 262,144 native context via YaRN when requested.
+        if "qwen3.6" in model_path.lower() and server_ctx_size > 262144 and supports_cli_flag("--rope-scaling", llama_bin):
+            yarn_scale = round(server_ctx_size / 262144.0, 4)
+            cmd.extend([
+                "--rope-scaling", "yarn",
+                "--rope-scale", str(yarn_scale),
+                "--yarn-orig-ctx", "262144",
+            ])
+
+        if supports_cli_flag("--cache-ram", llama_bin):
+            cache_ram_env = os.environ.get("AUTOMANAGER_CACHE_RAM_MIB") or os.environ.get("LLAMA_CACHE_RAM_MIB")
+            if cache_ram_env:
+                cmd.extend(["--cache-ram", str(cache_ram_env)])
+            else:
+                # This limit is per server, not shared by all instances. A
+                # percentage of host RAM on every server can exhaust the host.
+                cmd.extend(["--cache-ram", str(DEFAULT_CACHE_RAM_MIB)])
 
         # Tool use da API Anthropic (/v1/messages) exige o chat template Jinja.
         if supports_cli_flag("--jinja", llama_bin):
@@ -665,6 +738,10 @@ class ProcessManager:
         env["CUDA_VISIBLE_DEVICES"] = visible if visible is not None else ""
         env["GGML_CUDA_GRAPH_OPT"] = "1"
         env["GGML_CUDA_GRAPH_DEBUG"] = "1"
+        if os.path.isfile("/home/joao/qwen_draft_vocab.txt"):
+            env["LLAMA_MTP_DRAFT_VOCAB"] = "/home/joao/qwen_draft_vocab.txt"
+        env["LLAMA_DEC_SLOTS"] = "1"
+        env["LLAMA_DEC_MAX_TOK"] = "1"
 
         logger.info(f"Starting llama-server on port {port} for model {os.path.basename(model_path)}")
         try:
@@ -693,6 +770,11 @@ class ProcessManager:
             proc._start_time = time.time()
             with self._lock:
                 self.processes[port] = proc
+                try:
+                    with open(run_cfg_path, "r", encoding="utf-8") as fh:
+                        self._strata_names[port] = json.load(fh).get("model_name") or ""
+                except Exception:
+                    self._strata_names.pop(port, None)
                 self._requests[port] = StartRequest(
                     path=model_path,
                     card_id=card_id,
@@ -730,8 +812,118 @@ class ProcessManager:
             logger.exception("Failed to start llama-server")
             raise HTTPException(status_code=500, detail=str(e))
 
+    def _start_strata(
+        self,
+        model_path: str,
+        gpu_weights: list,
+        visible: Optional[str],
+        card_id: Optional[str],
+        context_size: int,
+        parallel_slots: int,
+        cache_type_k: str,
+        port: Optional[int],
+        manual_gpu_override: bool,
+    ) -> dict:
+        """Launch a Strata HTTP server instance for RTX 3090 or Tesla P100."""
+        api_token = self.token_mgr.get_or_create()
+        gpu_indices = [
+            int(idx) for idx in (visible or "").split(",") if idx.strip().isdigit()
+        ] or [0]
+
+        with self._lock:
+            if port is None:
+                port = SERVER_PORT
+                while port in self.processes or not self._is_port_free(port):
+                    port += 1
+
+        try:
+            cmd, env, cwd, run_cfg_path = build_strata_launch(
+                model_path=model_path,
+                gpu_indices=gpu_indices,
+                gpu_manager=self.gpu_manager,
+                port=port,
+                api_token=api_token,
+                context_size=context_size,
+                parallel_slots=parallel_slots,
+                cache_type_k=cache_type_k,
+            )
+            logger.info(
+                "Starting Strata on port %s for %s (GPUs=%s, cfg=%s)",
+                port,
+                os.path.basename(model_path),
+                gpu_indices,
+                run_cfg_path,
+            )
+            with self._lock:
+                if port in self.processes:
+                    existing_proc = self.processes.pop(port)
+                    try:
+                        existing_proc.send_signal(signal.SIGINT)
+                        existing_proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            existing_proc.kill()
+                        except Exception:
+                            pass
+                    self._requests.pop(port, None)
+
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            proc._start_time = time.time()
+            with self._lock:
+                self.processes[port] = proc
+                try:
+                    with open(run_cfg_path, "r", encoding="utf-8") as fh:
+                        self._strata_names[port] = json.load(fh).get("model_name") or ""
+                except Exception:
+                    self._strata_names.pop(port, None)
+                self._requests[port] = StartRequest(
+                    path=model_path,
+                    card_id=card_id,
+                    gpu_weights=gpu_weights,
+                    context_size=context_size,
+                    parallel_slots=parallel_slots,
+                    cache_type_k=cache_type_k,
+                    manual_gpu_override=manual_gpu_override,
+                    backend="strata",
+                    port=port,
+                )
+            self.log_manager.start_streaming(port, proc, cmd=cmd)
+            return {
+                "message": "Servidor Strata iniciado",
+                "port": port,
+                "start_time": proc._start_time,
+            }
+        except Exception as e:
+            logger.exception("Failed to start Strata server")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    def _is_instance_ready(self, port: int, proc: subprocess.Popen) -> bool:
+        """Check if a live backend process is answering HTTP /health 200."""
+        pid = getattr(proc, "pid", None)
+        if pid is not None and self._ready_ports.get(port) == pid:
+            return True
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.25) as resp:
+                if resp.status == 200:
+                    if pid is not None:
+                        self._ready_ports[port] = pid
+                    return True
+        except Exception:
+            pass
+        return False
+
     def get_status(self) -> dict:
         instances = []
+        live_items = []
         with self._lock:
             dead_ports = [
                 port for port, proc in self.processes.items()
@@ -740,19 +932,28 @@ class ProcessManager:
             for port in dead_ports:
                 self.processes.pop(port, None)
                 self._requests.pop(port, None)
+                self._ready_ports.pop(port, None)
+                self._strata_names.pop(port, None)
 
             for port, proc in self.processes.items():
-                req = self._requests.get(port)
-                status = "running" if proc.poll() is None else "stopped"
-                instances.append({
-                    "port": port,
-                    "status": status,
-                    "model": os.path.basename(req.path) if req else "unknown",
-                    "model_path": req.path if req else None,
-                    "card_id": req.card_id if req else None,
-                    "start_time": getattr(proc, "_start_time", None),
-                    "config": req.model_dump() if req else None,
-                })
+                live_items.append((port, proc, self._requests.get(port)))
+
+        for port, proc, req in live_items:
+            if proc.poll() is not None:
+                status = "stopped"
+            elif self._is_instance_ready(port, proc):
+                status = "running"
+            else:
+                status = "starting"
+            instances.append({
+                "port": port,
+                "status": status,
+                "model": self._strata_names.get(port) or (os.path.basename(req.path) if req else "unknown"),
+                "model_path": req.path if req else None,
+                "card_id": req.card_id if req else None,
+                "start_time": getattr(proc, "_start_time", None),
+                "config": req.model_dump() if req else None,
+            })
         return {
             "instances": instances,
             "recovery": self.recovery_state,
@@ -878,11 +1079,17 @@ class OOMWatchdog:
                 for port in active_ports:
                     try:
                         chunk = self._read_new_log(port)
-                        if chunk and self.READY_PATTERNS.search(chunk):
+                        ready_match = self.READY_PATTERNS.search(chunk) if chunk else None
+                        if ready_match:
                             self._ready_ports.add(port)
                             self._pending_oom_ports.discard(port)
 
-                        if chunk and self.OOM_PATTERNS.search(chunk):
+                        # Only treat OOMs that appear *after* the listening-state
+                        # marker (or in subsequent chunks) as post-ready OOMs;
+                        # non-fatal sched_reserve pipeline-parallelism retries
+                        # happen before listening and must not kill a ready server.
+                        oom_chunk = chunk[ready_match.end():] if ready_match else chunk
+                        if oom_chunk and self.OOM_PATTERNS.search(oom_chunk):
                             logger.warning(f"OOM detected on port {port} from server log")
                             if port in self._ready_ports:
                                 self._handle_oom(port)

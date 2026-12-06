@@ -162,7 +162,7 @@ def _is_mtp_filename(name_lower: str) -> bool:
     The legacy name is kept because the API/UI still expose ``mtp_*`` fields.
     """
     return name_lower.endswith(".gguf") and (
-        name_lower.startswith(("mtp-", "mtp_", "dflash-", "dflash_"))
+        name_lower.startswith(("mtp-", "mtp_", "dflash-", "dflash_", "dspark-", "dspark_"))
     )
 
 
@@ -174,7 +174,7 @@ _GGUF_QUANT_SUFFIX_RE = re.compile(
 
 def _mtp_compatibility_key(filename: str) -> str:
     stem = re.sub(r"\.gguf$", "", os.path.basename(filename), flags=re.IGNORECASE)
-    stem = re.sub(r"^(?:mtp|dflash)[-_]", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"^(?:mtp|dflash|dspark)[-_]", "", stem, flags=re.IGNORECASE)
     stem = _GGUF_QUANT_SUFFIX_RE.sub("", stem)
     stem = re.sub(r"-ud$", "", stem, flags=re.IGNORECASE)
     return stem.lower().replace("_", "-")
@@ -199,7 +199,7 @@ def _mtp_paths_for_model(model_path: str, drafts: List[dict]) -> List[str]:
         for draft in drafts
         if os.path.dirname(draft["path"]) == model_dir
         and re.match(
-            r"^dflash[-_](?:kquant|(?:i?q|bf|f)\d)",
+            r"^(?:dflash|dspark)[-_](?:kquant|(?:i?q|bf|f)\d)",
             os.path.basename(draft["path"]).lower(),
         )
     )
@@ -272,6 +272,9 @@ class ModelScanner:
                         projectors.append(item)
                     elif _is_mtp_filename(name_lower):
                         mtp_models.append(item)
+                    elif name_lower.endswith(".strata.json"):
+                        item["backend"] = "strata"
+                        models.append(item)
                     elif name_lower.endswith(".gguf"):
                         models.append(item)
         except OSError as e:

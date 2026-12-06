@@ -748,26 +748,32 @@ export function pickFrequentModels(models, cfg, limit = 6) {
             .filter(i => i.status === 'running')
             .map(i => (i.model_path || '').replace(/\\/g, '/'))
     );
+    const startingPaths = new Set(
+        (state.activeInstances || [])
+            .filter(i => i.status === 'starting')
+            .map(i => (i.model_path || '').replace(/\\/g, '/'))
+    );
 
     const ranked = (models || []).map(model => {
         const path = model.path.replace(/\\/g, '/');
         const saved = modelConfigs[path] || model.last_config || window.modelConfigs[path] || {};
         const isDefault = defaultSet.has(path);
         const isRunning = runningPaths.has(path);
+        const isStarting = !isRunning && startingPaths.has(path);
         const hasSavedConfig = Object.keys(saved).length > 0;
         let score = 0;
 
         if (isDefault) score += 1_000_000;
-        if (isRunning) score += 500_000;
+        if (isRunning || isStarting) score += 500_000;
         if (hasSavedConfig) score += 10_000;
         if (saved.last_started) {
             const ts = Date.parse(saved.last_started);
             if (!Number.isNaN(ts)) score += ts / 1000;
         }
 
-        return { model, path, saved, isDefault, isRunning, hasSavedConfig, score };
+        return { model, path, saved, isDefault, isRunning, isStarting, hasSavedConfig, score };
     })
-        .filter(item => item.isDefault || item.isRunning || item.hasSavedConfig)
+        .filter(item => item.isDefault || item.isRunning || item.isStarting || item.hasSavedConfig)
         .sort((a, b) => b.score - a.score)
         .slice(0, limit);
 
@@ -799,11 +805,12 @@ export function renderNoTabShortcuts(models = null, cfg = null) {
     panel.classList.remove('hidden');
     if (countEl) countEl.textContent = `${shortcuts.length} atalho${shortcuts.length === 1 ? '' : 's'}`;
 
-    grid.innerHTML = shortcuts.map(({ model, path, saved, isDefault, isRunning }) => {
+    grid.innerHTML = shortcuts.map(({ model, path, saved, isDefault, isRunning, isStarting }) => {
         const displayName = model.name.replace(/\.gguf$/i, '');
         const contextLabel = formatContextLabel(saved.context_size);
         const badges = [
             isRunning ? '<span class="text-ui-caption font-black uppercase tracking-wider text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded border border-emerald-500/20">Online</span>' : '',
+            isStarting ? '<span class="text-ui-caption font-black uppercase tracking-wider text-amber-400 bg-amber-500/10 px-2 py-1 rounded border border-amber-500/20">Subindo...</span>' : '',
             isDefault ? '<span class="text-ui-caption font-black uppercase tracking-wider text-blue-400 bg-blue-500/10 px-2 py-1 rounded border border-blue-500/20">Auto-Start</span>' : '',
         ].filter(Boolean).join('');
 
