@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import subprocess
+import json
+import re
+import threading
+import time
+import urllib.request
 from dataclasses import dataclass, field
 from typing import List, Literal, Optional
 
@@ -10,6 +15,10 @@ from log_manager import logger
 
 SHA_SHORT_LEN = 7
 LOG_FIELD_SEP = "\x1f"
+CLIPROXY_RELEASES_URL = "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest"
+CLIPROXY_RELEASE_PAGE = "https://github.com/router-for-me/CLIProxyAPI/releases/latest"
+_cliproxy_update_lock = threading.Lock()
+_cliproxy_update_cache = (0.0, None)
 
 
 @dataclass(frozen=True)
@@ -181,6 +190,48 @@ def check_for_updates(
         branch=branch,
         commits=commits,
     )
+
+
+def check_cliproxy_updates(binary_path: str) -> dict:
+    """Compare the installed CLIProxyAPI version with the latest GitHub release."""
+    global _cliproxy_update_cache
+    now = time.monotonic()
+    with _cliproxy_update_lock:
+        cached_at, cached_result = _cliproxy_update_cache
+        if cached_result is not None and now - cached_at < 6 * 60 * 60:
+            return cached_result
+
+        try:
+            installed = subprocess.run(
+                [binary_path, "-version"], capture_output=True, text=True,
+                timeout=5, check=False,
+            )
+            output = installed.stdout + installed.stderr
+            match = re.search(r"CLIProxyAPI Version:\s*v?([0-9]+(?:\.[0-9]+){2})", output)
+            if not match:
+                raise RuntimeError("versao instalada indisponivel")
+            current_version = match.group(1)
+
+            request = urllib.request.Request(
+                CLIPROXY_RELEASES_URL,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "AutoManager"},
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                release = json.load(response)
+            latest_version = str(release["tag_name"]).removeprefix("v")
+            result = {
+                "status": "ok",
+                "update_available": tuple(map(int, latest_version.split("."))) > tuple(map(int, current_version.split("."))),
+                "current_version": current_version,
+                "latest_version": latest_version,
+                "release_url": CLIPROXY_RELEASE_PAGE,
+            }
+        except Exception as exc:
+            logger.info("Nao foi possivel verificar CLIProxyAPI: %s", exc)
+            result = {"status": "error"}
+
+        _cliproxy_update_cache = (now, result)
+        return result
 
 
 def update_and_restart(install_root: str) -> tuple[bool, str]:

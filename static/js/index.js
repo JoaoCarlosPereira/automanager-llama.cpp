@@ -20,12 +20,12 @@ import {
     startCliproxyAuth, manageOllamaCloudAuth, deleteOllamaCloudAccount, deleteCliproxyAccount, refreshCliproxyModalAccounts, closeCliproxyAuthModal, cancelCliproxyAuth, submitCliproxyAuthCallback,
     copyCliproxyDeviceCode, copyCliproxyAuthUrl, openCliproxyAuthWindow, toggleCliproxyManualImport, submitCliproxyManualImport,
     setPlatformAutoStart, setPlatformVisionEnabled, setLocalVisionEnabled,
-} from './models.js?v=4.2.59';
-import { checkForUpdates, dismissVersionModal } from './version.js?v=4.2.59';
+} from './models.js?v=4.2.62';
+import { checkForUpdates, dismissVersionModal } from './version.js?v=4.2.63';
 import {
     proxyToggleEnabled, setProxyPrimary, setProxyEligible, setProxyMaxParallel,
     updateProxyPanel, proxyDeleteSession, proxyClearAllSessions, proxyReassignSession,
-} from './proxy.js?v=4.2.59';
+} from './proxy.js?v=4.2.62';
 
 window.modelConfigs = window.modelConfigs || {};
 

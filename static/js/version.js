@@ -1,7 +1,37 @@
-import { apiFetch } from './auth.js?v=4.2.59';
+import { apiFetch } from './auth.js?v=4.2.62';
 
 const DISMISS_KEY = 'version-update-dismissed';
 let checked = false;
+let cliproxyChecked = false;
+
+async function checkCLIProxyVersion() {
+    if (cliproxyChecked) return;
+    cliproxyChecked = true;
+    try {
+        const res = await apiFetch('/api/cliproxy/version-check');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.status !== 'ok' || !data.update_available) return;
+
+        const notice = document.createElement('aside');
+        notice.className = 'fixed top-5 right-5 z-[100] w-[min(24rem,calc(100vw-2.5rem))] rounded-2xl border border-amber-400/40 bg-slate-950 p-4 text-sm text-slate-100 shadow-2xl';
+        const message = document.createElement('p');
+        message.textContent = `CLIProxyAPI ${data.latest_version} está disponível. Versão instalada: ${data.current_version}.`;
+        const actions = document.createElement('div');
+        actions.className = 'mt-3 flex items-center gap-3';
+        const link = document.createElement('a');
+        link.href = data.release_url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.className = 'text-amber-300 underline';
+        link.textContent = 'Ver release';
+        actions.append(link);
+        notice.append(message, actions);
+        document.body.appendChild(notice);
+    } catch (e) {
+        // A verificação não interfere na operação do dashboard.
+    }
+}
 
 function getModal() {
     return document.getElementById('version-update-modal');
@@ -94,6 +124,7 @@ export function dismissVersionModal() {
 }
 
 export async function checkForUpdates() {
+    checkCLIProxyVersion();
     if (checked) return;
     checked = true;
 

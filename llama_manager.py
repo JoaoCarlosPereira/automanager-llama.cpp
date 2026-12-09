@@ -112,7 +112,7 @@ from platform_generic_openai import (
     GenericOpenAICatalog,
     GenericOpenAIProvider,
 )
-from version_manager import check_for_updates
+from version_manager import check_for_updates, check_cliproxy_updates
 from schemas import (
     BATCH_SIZE_PRESETS,
     CACHE_TYPE_PRESETS,
@@ -153,7 +153,7 @@ from paths import CONFIG_PATH, INSTALL_ROOT, get_paths, update_models_dir, reloa
 from utils import mask_api_key
 
 # Version tracking
-_DASHBOARD_JS_V = "4.2.59"  # Unifica modulos JS e corrige exibicao de cotas semanal/sessao por conta
+_DASHBOARD_JS_V = "4.2.63"  # Aviso de atualizacao do CLIProxyAPI no canto da interface
 
 MANAGER_PORT = 8000
 GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 5
@@ -1904,6 +1904,7 @@ async def _fetch_sidecar_models(port: int) -> List[Dict[str, Any]]:
     try:
         resp = await client.get(
             f"http://127.0.0.1:{port}/v1/models",
+            headers={"Accept-Encoding": "identity"},
             timeout=5.0,
         )
         resp.raise_for_status()
@@ -3158,6 +3159,16 @@ async def system_version_check(authenticated: bool = Depends(require_auth)):
     return await asyncio.to_thread(check_for_updates, INSTALL_ROOT)
 
 
+@app.get("/api/cliproxy/version-check")
+async def cliproxy_version_check(authenticated: bool = Depends(require_auth)):
+    if not authenticated:
+        raise HTTPException(status_code=401)
+    detection = platform_manager.cliproxy_detection
+    if not detection.detected or not detection.path:
+        return {"status": "unavailable"}
+    return await asyncio.to_thread(check_cliproxy_updates, detection.path)
+
+
 async def _aggregate_models_response(
     instances: List[Dict[str, Any]], headers: Dict[str, str]
 ) -> JSONResponse:
@@ -3176,7 +3187,8 @@ async def _aggregate_models_response(
             return is_platform, provider, []
         url = f"http://127.0.0.1:{port}/v1/models"
         try:
-            resp = await client.get(url, headers=headers)
+            model_headers = {**headers, "Accept-Encoding": "identity"}
+            resp = await client.get(url, headers=model_headers)
             resp.raise_for_status()
             models = resp.json().get("data") or []
             if is_platform:
@@ -7700,6 +7712,8 @@ def _auto_start_platform_with_retry(backend_id: str) -> bool:
     retry_delays = (
         _OLLAMA_CLOUD_AUTO_START_RETRY_DELAYS
         if backend_id == "platform:ollama-cloud"
+        else (2.0, 5.0, 10.0)
+        if backend_id in {"platform:codex", "platform:claude-code"}
         else ()
     )
     attempts = len(retry_delays) + 1
