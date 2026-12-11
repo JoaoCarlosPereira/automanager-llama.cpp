@@ -963,8 +963,11 @@ class OOMWatchdog:
     OOM_PATTERNS = re.compile(
         r"(?i)(out of memory|cuda error|failed to allocate|malloc failed|c10\.Error)"
     )
+    BENIGN_OOM_BANNER = re.compile(
+        r"(?i)last time,\s*strata did not end normally\b"
+    )
     READY_PATTERNS = re.compile(
-        r"(?i)(model loaded|server is listening|listening on http://)"
+        r"(?i)(model loaded|server is listening|listening on http://|ready:\s*https?://)"
     )
 
     def __init__(
@@ -1088,6 +1091,12 @@ class OOMWatchdog:
                         # non-fatal sched_reserve pipeline-parallelism retries
                         # happen before listening and must not kill a ready server.
                         oom_chunk = chunk[ready_match.end():] if ready_match else chunk
+                        if oom_chunk:
+                            # Strip Strata's unclean-shutdown info banner ("...or the computer ran out of memory")
+                            oom_chunk = "\n".join(
+                                line for line in oom_chunk.splitlines()
+                                if not self.BENIGN_OOM_BANNER.search(line)
+                            )
                         if oom_chunk and self.OOM_PATTERNS.search(oom_chunk):
                             logger.warning(f"OOM detected on port {port} from server log")
                             if port in self._ready_ports:

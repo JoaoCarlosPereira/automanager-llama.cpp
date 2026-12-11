@@ -154,3 +154,41 @@ def test_process_manager_reports_starting_until_health_ok():
     with patch("urllib.request.urlopen", return_value=ok_resp):
         st = pm.get_status()
         assert st["instances"][0]["status"] == "running"
+
+
+def test_keep_runtime_args_preserves_tuned_card(tmp_path, monkeypatch):
+    strata_root = tmp_path / "strata"
+    (strata_root / "terminal").mkdir(parents=True)
+    (strata_root / "terminal" / "strata.py").write_text("# stub\n", encoding="utf-8")
+    for sub in ("build-q4lite-sm86", "build-q4lite-sm60"):
+        d = strata_root / sub
+        d.mkdir()
+        exe = d / "strata"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        exe.chmod(0o755)
+    custom = tmp_path / "custom-strata"
+    custom.write_text("#!/bin/sh\n", encoding="utf-8")
+    custom.chmod(0o755)
+    monkeypatch.setenv("STRATA_ROOT", str(strata_root))
+
+    desc = tmp_path / "qwen4-1m.strata.json"
+    desc.write_text(
+        json.dumps({
+            "args": ["--max-context", "1048576", "--kv-resident", "163840",
+                     "--conversation-cache-mib", "0", "--prefill", "4096"],
+            "env": {"STRATA_SELECT_LONG": "1", "STRATA_TOPK_MULTI": "1"},
+            "exe": str(custom),
+            "keep_runtime_args": True,
+        }),
+        encoding="utf-8",
+    )
+    _cmd, env, _cwd, cfg_path = build_strata_launch(
+        str(desc), [2], _fake_gpu_manager(), port=8095, api_token="tok", context_size=1048576
+    )
+    cfg = json.loads(open(cfg_path, encoding="utf-8").read())
+    args = cfg["args"]
+    assert cfg["exe"] == str(custom)
+    assert args[args.index("--kv-resident") + 1] == "163840"
+    assert args[args.index("--conversation-cache-mib") + 1] == "0"
+    assert cfg["env"]["STRATA_TOPK_MULTI"] == "1"
+    assert "keep_runtime_args" not in cfg

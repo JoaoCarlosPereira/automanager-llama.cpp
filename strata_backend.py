@@ -308,11 +308,17 @@ def build_strata_launch(
             "model_name": os.path.basename(base_dir),
         }
 
+    # Cards tuned by hand (e.g. the RTX 3090 1M-context profile) can opt out of the
+    # automatic KV-resident/prefill/conversation-cache/executable overrides below.
+    keep_runtime = bool(cfg.pop("keep_runtime_args", False))
+
     args = list(cfg.get("args") or [])
     if context_size and context_size > 0:
         _replace_or_append_arg(args, "--max-context", str(int(context_size)))
 
-    if arch == "sm60":
+    if keep_runtime:
+        pass
+    elif arch == "sm60":
         # 16 GB P100 requires KV streaming for large contexts
         _replace_or_append_arg(args, "--kv-resident", "20480")
         _replace_or_append_arg(args, "--prefill", "auto:16384")
@@ -324,7 +330,8 @@ def build_strata_launch(
     # and lock the 11.5 GiB PLE table in RAM so token generation never hits the HDD.
     _replace_or_append_arg(args, "--mmap-experts")
     _replace_or_append_arg(args, "--ple-io", "ram")
-    _replace_or_append_arg(args, "--conversation-cache-mib", "2048")
+    if not keep_runtime:
+        _replace_or_append_arg(args, "--conversation-cache-mib", "4096")
 
     # Preserve DFlash2 tuning flags in user_args so `strata.py serve` does not
     # reset them to its built-in defaults (--spec 6 --draft-conf 0.7).
@@ -337,6 +344,9 @@ def build_strata_launch(
     if user_args:
         cfg["user_args"] = user_args
 
+    custom_exe = str(cfg.get("exe") or "") if keep_runtime else ""
+    if custom_exe and os.path.isfile(custom_exe) and os.access(custom_exe, os.X_OK):
+        exe_path = custom_exe
     cfg["exe"] = exe_path
     cfg["args"] = args
     cfg["cwd"] = strata_root
