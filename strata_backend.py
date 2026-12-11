@@ -331,7 +331,7 @@ def build_strata_launch(
     _replace_or_append_arg(args, "--mmap-experts")
     _replace_or_append_arg(args, "--ple-io", "ram")
     if not keep_runtime:
-        _replace_or_append_arg(args, "--conversation-cache-mib", "2048")
+        _replace_or_append_arg(args, "--conversation-cache-mib", "4096")
 
     # Preserve DFlash2 tuning flags in user_args so `strata.py serve` does not
     # reset them to its built-in defaults (--spec 6 --draft-conf 0.7).
